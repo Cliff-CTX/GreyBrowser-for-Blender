@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+id = "greybrowser_public"
+version = "0.1.188"
+name = "GreyBrowser"
+tagline = "Browse and import local materials, textures, and lighting"
+maintainer = "GreyBrowser contributors"
+type = "add-on"
+blender_version_min = "4.5.0"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Material", "Import-Export"]
+
+[permissions]
+network = "Download assets, previews, and GreyBrowser updates"
+files = "Read asset libraries and save downloads and previews"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc"]
