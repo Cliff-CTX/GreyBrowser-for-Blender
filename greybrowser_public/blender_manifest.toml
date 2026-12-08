@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "greybrowser_public"
-version = "0.1.188"
+version = "0.1.192"
 name = "GreyBrowser"
 tagline = "Browse and import local materials, textures, and lighting"
 maintainer = "GreyBrowser contributors"

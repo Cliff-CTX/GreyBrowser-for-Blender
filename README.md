@@ -15,7 +15,7 @@ The dark browser opens in the 3D View or Shader Editor. Drag its title to move i
 
 Open the gear beside search for **Browser Settings**. Set thumbnail size and choose **Blender Theme** or **Dark Overlay** for the browser frame and controls. Asset cards stay dark. **Back** returns to the current grid.
 
-Enable **Floating Window** in Browser Settings to open GreyBrowser in a separate, resizable Blender window the next time you open it from the 3D View. Use the window's title bar to move it. Dismiss it with its close button or press **Shift+Alt+G** again in the 3D View. GreyBrowser closes saved copies of the detached window when a blend file is opened.
+By default, the GPU browser opens in a separate, resizable Blender window from the 3D View. Turn off **Floating Window** at the top of Browser Settings to use the overlay the next time you open GreyBrowser. Use the floating window's title bar to move it. Dismiss it with its close button or press **Shift+Alt+G** again in the 3D View. GreyBrowser closes saved copies of the detached window when a blend file is opened.
 
 The browser’s **…** menu opens Preferences, library tools, and material import mapping. In Poly Haven, use **Local** to see downloaded assets only. Select an online asset and use **Download…** to pick an exact resolution. The browser shows a progress row with **Cancel** while a transfer runs.
 

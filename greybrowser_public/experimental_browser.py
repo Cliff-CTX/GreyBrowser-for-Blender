@@ -314,14 +314,15 @@ class Overlay(Canvas):
         self.hits.append((rect, command, value))
         over = self.hover is not None and inside(rect, *self.hover)
         if card:
-            self.draw_card_icon(rect, text, self.card_palette, active=active or over)
+            text_color = self.palette.accent if command == "star" and active else None
+            self.draw_card_icon(rect, text, self.card_palette, active=active or over, text_color=text_color)
             return
         palette = self.palette
         self.rect(rect, palette.selected if active or over else palette.surface, 6*self.scale)
         color = palette.selected_text if active or over else palette.text
         self.label(x+9*self.scale, y+(h-9*self.scale)/2, text, 11, color, w-16*self.scale)
 
-    def draw_card_icon(self, rect, text, palette, *, active=False):
+    def draw_card_icon(self, rect, text, palette, *, active=False, text_color=None):
         x, y, w, h = rect
         s = self.scale
         background = palette.card_icon
@@ -330,7 +331,9 @@ class Overlay(Canvas):
         self.rect(rect, background, 6*s)
         blf.size(0, max(8, round(11*s)))
         text_width = blf.dimensions(0, text)[0]
-        self.label(x+(w-text_width)/2, y+(h-9*s)/2, text, 11, palette.selected_text if active else palette.text)
+        if text_color is None:
+            text_color = palette.selected_text if active else palette.text
+        self.label(x+(w-text_width)/2, y+(h-9*s)/2, text, 11, text_color)
 
     def gradient(self, rect, colors):
         x, y, w, h = rect
@@ -832,6 +835,13 @@ class Overlay(Canvas):
         field_x = left+label_width
         field_width = min(right-field_x, 340*s)
         y = top-79*s
+        self.label(left, y+9*s, "Floating Window", color=self.palette.text)
+        self.button((field_x, y, 55*s, 26*s), "On" if prefs.experimental_floating else "Off",
+                    "floating", active=prefs.experimental_floating)
+        hint = "Applies next time you open from the 3D View" if field_width >= 285*s else "Next 3D View open"
+        self.label(field_x+63*s, y+9*s, hint, 11,
+                   self.palette.muted, field_width-63*s)
+        y -= 36*s
         self.label(left, y+9*s, "Appearance", color=self.palette.text)
         styles = (("BLENDER", "Blender Theme"), ("DARK", THEME_LABEL))
         if field_width < 200*s:
@@ -851,13 +861,6 @@ class Overlay(Canvas):
         limits = state.bl_rna.properties["icon_size"]
         fraction = (state.icon_size-limits.hard_min)/(limits.hard_max-limits.hard_min)
         self.rect((field_x+5*s, y+3*s, (field_width-10*s)*fraction, 2*s), self.palette.accent)
-        y -= 36*s
-        self.label(left, y+9*s, "Floating Window", color=self.palette.text)
-        self.button((field_x, y, 55*s, 26*s), "On" if prefs.experimental_floating else "Off",
-                    "floating", active=prefs.experimental_floating)
-        hint = "Applies next time you open GreyBrowser" if field_width >= 285*s else "Next open"
-        self.label(field_x+63*s, y+9*s, hint, 11,
-                   self.palette.muted, field_width-63*s)
 
     def draw_grid(self, browser, state, visible, columns, left, clip,
                   offset, card_width, card_height, caption, gap):
@@ -870,14 +873,15 @@ class Overlay(Canvas):
         self.texture_limit = max(96, len(visible))
         clip_left, bottom, right, top = clip
         scissor = gpu.state.scissor_get()
-        viewport_x, viewport_y, _, _ = gpu.state.viewport_get()
-        scissor_x, scissor_y, scissor_width, scissor_height = scissor
-        start = max(scissor_x, viewport_x+clip_left)
-        end = min(scissor_x+scissor_width, viewport_x+right)
-        low = max(scissor_y, viewport_y+bottom)
-        high = min(scissor_y+scissor_height, viewport_y+top)
-        gpu.state.scissor_set(start, low, max(0, end-start), max(0, high-low))
+        viewport_x, viewport_y, viewport_width, viewport_height = gpu.state.viewport_get()
+        start = viewport_x+max(0, clip_left)
+        end = viewport_x+min(viewport_width, right)
+        low = viewport_y+max(0, bottom)
+        high = viewport_y+min(viewport_height, top)
         first_hit = len(self.hits)
+        # Blender may leave scissor testing disabled for POST_PIXEL drawing.
+        gpu.state.scissor_set(start, low, max(0, end-start), max(0, high-low))
+        gpu.state.scissor_test_set(True)
         try:
             for index, asset in enumerate(visible):
                 row, col = divmod(index, columns)
@@ -891,6 +895,7 @@ class Overlay(Canvas):
                 card_right = round(left+(col+1)*(card_width+gap))-gap
                 self.draw_card(browser, state, asset, (card_x, card_y, card_right-card_x, card_height), caption)
         finally:
+            gpu.state.scissor_test_set(False)
             gpu.state.scissor_set(*scissor)
         if self.thumbnails_deferred:
             browser.background.watch(self.redraw, .008)

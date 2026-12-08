@@ -203,7 +203,8 @@ class ThemeEditor:
             overlay.card_caption(rect, caption, name, "Sample", p, self.layout, index == 1)
             if card_width >= 48*s:
                 overlay.draw_card_icon((rect[0]+4*s, card_top-22*s, 18*s, 18*s),
-                                       "★" if index == 1 else "☆", p, active=index == 1)
+                                       "★" if index == 1 else "☆", p, active=index == 1,
+                                       text_color=p.accent if index == 1 else None)
                 overlay.draw_card_icon((rect[0]+card_width-22*s, card_top-22*s, 18*s, 18*s), "i", p)
 
 

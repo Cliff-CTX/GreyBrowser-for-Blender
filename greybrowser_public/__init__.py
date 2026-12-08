@@ -1055,7 +1055,7 @@ class GREYBROWSER_Preferences(bpy.types.AddonPreferences):
     experimental_floating: BoolProperty(
         name="Floating Window",
         description="Open the browser in a separate Blender window from the 3D View",
-        default=False,
+        default=True,
     )
     browser_style: EnumProperty(
         name="Browser Appearance",
