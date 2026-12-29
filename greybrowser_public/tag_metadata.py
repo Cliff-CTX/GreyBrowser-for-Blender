@@ -44,6 +44,12 @@ PATTERN_TERMS = {"patterned": r"patterned|herring ?bone|chevron|basket ?weave|gi
                               r"pinstripes?|striped|mosaic tiles?|checkerboard|checkered"}
 TEXTURE_TERMS = {"surface-imperfection": r"surface imperfections?|surface defects?",
                  "gobo": r"gobos?"}
+SHARED_ASSETS = {
+    "material": ("materials:", "quixel:quixel:", "polyhaven_materials:polyhaven:", "pbr:"),
+    "hdri": ("hdris:", "lightmaps:", "polyhaven_hdris:polyhaven:",
+             "pbr_hdris:", "pbr_light_maps:"),
+    "texture": ("textures:", "pbr_textures:"),
+}
 COLOR_WORDS = re.compile(r"\b(?:" + "|".join((*tag_contract.GROUPS["color"], "grey")) + r")\b")
 COLOR_SPECIES = re.compile(r"\b(?:black walnut|(?:red|white) (?:oak|cedar)|(?:white|yellow) pine|blue spruce)\b")
 
@@ -55,9 +61,18 @@ def normalized(value):
     return " ".join(re.sub(r"[^a-z0-9]+", " ", value.casefold()).split())
 
 
+_PATTERNS = {terms: re.compile(rf"\b(?:{terms})\b")
+             for vocabulary in (FAMILY_TERMS, ENVIRONMENT_TERMS, FINISH_TERMS,
+                                TIME_TERMS, PATTERN_TERMS, TEXTURE_TERMS)
+             for terms in vocabulary.values()}
+
+
 def matches(text, vocabulary):
+    if not text:
+        return {}
     return {tag: match.group() for tag, terms in vocabulary.items()
-            if (match := re.search(rf"\b(?:{terms})\b", text))}
+            if (match := _PATTERNS[terms].search(text))}
+
 
 def explicit_tag(fields, field_names, vocabulary):
     for field in field_names:

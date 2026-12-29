@@ -8,24 +8,50 @@ from time import monotonic, sleep
 
 import bpy.utils.previews
 import numpy as np
+import imbuf
 
 HEADER = struct.Struct("<II")
 MAX_EDGE = 384
 
 
-def preview_pixels(preview):
+def preview_pixels(preview, edge=MAX_EDGE):
     width, height = preview.image_size
     if not width or not height:
         return None
     packed = np.empty(width*height, dtype=np.int32)
     preview.image_pixels.foreach_get(packed)
-    step = max(1, (max(width, height)+MAX_EDGE-1)//MAX_EDGE)
+    step = max(1, (max(width, height)+edge-1)//edge)
     return packed.view(np.uint8).reshape(height, width, 4)[::step, ::step]
 
 
-def decode(path, stream, previews):
+def decode_source(path, edge, stream, previews):
+    picture = None
     try:
-        pixels = preview_pixels(previews.load(path, path, "IMAGE"))
+        picture = imbuf.load(path)
+        w, h = picture.size
+        scale = min(1, edge / max(w, h))
+        if scale < 1:
+            picture.resize((max(1, round(w*scale)), max(1, round(h*scale))), method="BILINEAR")
+        picture.convert_buffer_type("BYTE")
+        with picture.with_buffer() as data:
+            # ImBuf is top-down. GPU texture coordinates start at the bottom.
+            pixels = np.asarray(data)[::-1]
+            h, w, channels = pixels.shape
+            if channels != 4 or pixels.dtype != np.uint8:
+                raise ValueError("Unsupported buffer")
+            stream.write(HEADER.pack(w, h))
+            stream.write(pixels.tobytes())
+    except (RuntimeError, ValueError, OSError, TypeError, AttributeError, ZeroDivisionError):
+        # Blender versions without ImBuf.with_buffer still expose preview pixels.
+        decode(path, stream, previews, edge)
+    finally:
+        if picture:
+            picture.free()
+
+
+def decode(path, stream, previews, edge=MAX_EDGE):
+    try:
+        pixels = preview_pixels(previews.load(path, path, "IMAGE"), edge)
         if pixels is not None:
             height, width = pixels.shape[:2]
             stream.write(HEADER.pack(width, height))
@@ -54,7 +80,10 @@ def main(root):
             request.unlink()
             with draft.open("wb") as stream:
                 for path in paths:
-                    decode(path, stream, previews)
+                    if isinstance(path, list):
+                        decode_source(*path, stream, previews)
+                    else:
+                        decode(path, stream, previews)
             draft.replace(response)
             idle_deadline = monotonic() + 8
     finally:

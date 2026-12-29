@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import bmesh
 import bpy
-from bpy.props import BoolProperty, StringProperty
+from bpy.props import StringProperty
 
 from . import asset_actions, asset_records, polyhaven, polyhaven_import
 
@@ -38,21 +38,6 @@ def catalog_entries(catalog, preferred, allow_remote):
         resolution = poly_variants.get((catalog.root, asset["_key"]))
         entries.append(asset_records.exact_variant(asset, resolution) or asset)
     return entries, aliases
-
-
-def draw_status(layout, show_catalog):
-    if poly_catalog_status and show_catalog:
-        layout.label(text=poly_catalog_status, translate=False)
-    if poly_status:
-        row = layout.row(align=True)
-        row.label(text=poly_status, translate=False)
-        if poly_download:
-            received, total, rate = poly_download.progress.snapshot()
-            if total:
-                layout.progress(factor=min(1.0, received / total), type="BAR",
-                                text=f"{polyhaven.format_bytes(received)} / {polyhaven.format_bytes(total)} · "
-                                     f"{polyhaven.format_bytes(rate)}/s")
-            row.operator("greybrowser.poly_cancel", text="", icon="CANCEL")
 
 
 def poly_enabled(context):
@@ -162,34 +147,47 @@ def finish_poly_download(job):
         return
     variants = {(job.root, asset["_key"]): resolution for asset, resolution in completed
                 if job.mode or len(completed) == 1}
-    if not refresh_downloaded_library(job.root, [asset for asset, _ in completed], variants):
+    refreshed = refresh_downloaded_library(job.root, [asset for asset, _ in completed], variants)
+    if job.cancelled.is_set() or error or not job.mode:
         return
     asset, resolution = completed[-1]
-    if job.cancelled.is_set() or not job.mode or not poly_enabled(bpy.context):
-        return
+    reason = apply_download(job, asset, resolution) if refreshed else "Library folder changed"
+    if reason:
+        poly_status = f"Downloaded, action skipped. {reason}"
+
+
+def apply_download(job, asset, resolution):
+    """Return a reason when the original target can no longer receive this asset."""
     from . import by_id
+    if not poly_enabled(bpy.context):
+        return "Poly Haven is offline"
     current = by_id.get(asset["_key"])
     if not current or current.get("remote"):
-        return
+        return "Asset is no longer in the active library"
     try:
         if (job.window not in bpy.context.window_manager.windows[:] or job.window.screen != job.screen
                 or job.area not in job.screen.areas[:]
                 or job.area.type != job.area_type or job.region not in job.area.regions[:]):
-            return
+            return "Source editor changed"
         with bpy.context.temp_override(window=job.window, area=job.area, region=job.region):
             if poly_target(bpy.context, job.mode) != job.target:
-                return
-            asset_actions.run(current, job.mode, job.projection, resolution=resolution, allow_download=False)
-    except (ReferenceError, RuntimeError):
-        return
+                return "Selection, scene or settings changed"
+            result = asset_actions.run(current, job.mode, job.projection, resolution=resolution, allow_download=False)
+            if "CANCELLED" in result:
+                return "Check the selection and asset files"
+    except ReferenceError:
+        return "Source editor closed"
+    except RuntimeError as error:
+        return str(error).strip().removeprefix("Error: ") or "Blender rejected the action"
 
 
 def poll_poly():
-    from . import active_sources, catalog_source, gallery_ui, publish_catalog, redraw, refresh_downloaded_library, refresh_open_browsers
+    from . import active_sources, catalog_source, publish_catalog, redraw, refresh_downloaded_library, refresh_open_browsers
 
     global poly_catalog, poly_catalog_job, poly_catalog_status, poly_download
     global poly_import_job, poly_import_plan, poly_import_status
     changed = False
+    notice = None
     if poly_catalog_job and poly_catalog_job.done():
         try:
             poly_catalog = poly_catalog_job.result()
@@ -203,6 +201,7 @@ def poll_poly():
     if poly_download and poly_download.future.done():
         job, poly_download = poly_download, None
         finish_poly_download(job)
+        notice = poly_status
         changed = True
     if poly_import_job and poly_import_job.future.done():
         job, poly_import_job = poly_import_job, None
@@ -222,9 +221,7 @@ def poll_poly():
             poly_import_status = str(error)
         changed = True
     if changed:
-        refresh_open_browsers()
-        for gallery in gallery_ui.galleries.values():
-            gallery_ui.refresh_gallery(gallery)
+        refresh_open_browsers(notice)
         redraw()
     elif poly_download:
         progress = poly_download.progress.snapshot()[:2]
@@ -304,135 +301,6 @@ class GREYBROWSER_OT_PolyCancel(bpy.types.Operator):
         poly_download.cancelled.set()
         poly_status = "Cancelling Poly Haven download…"
         return {"FINISHED"}
-
-
-class GREYBROWSER_OT_PolyChoose(bpy.types.Operator):
-    bl_idname = "greybrowser.poly_choose"
-    bl_label = "Download…"
-    bl_description = "Choose an available Poly Haven resolution"
-    bl_options = {"INTERNAL"}
-    asset_id: StringProperty()
-    keep_open: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
-
-    def invoke(self, context, event):
-        from . import background, by_id
-
-        self.asset = by_id.get(self.asset_id)
-        if not self.asset or not self.asset.get("polyhaven_slug"):
-            return {"CANCELLED"}
-        self.slug = slug = self.asset["polyhaven_slug"]
-        self.region = None
-        self.error = ""
-        if self.slug not in poly_manifests and self.asset.get("online") and poly_enabled(context):
-            future = background.submit(polyhaven.manifest, self.slug)
-
-            def update():
-                if not future.done():
-                    return 0.15
-                try:
-                    poly_manifests[slug] = future.result()
-                except (OSError, ValueError) as error:
-                    try:
-                        self.error = str(error)
-                    except ReferenceError:
-                        return None
-                try:
-                    if self.region:
-                        self.region.tag_refresh_ui()
-                except ReferenceError:
-                    pass
-                return None
-
-            background.watch(update, 0.15)
-        if self.keep_open:
-            return context.window_manager.invoke_props_dialog(
-                self, width=430, title="Poly Haven Resolutions", confirm_text="Close")
-        return context.window_manager.invoke_popup(self, width=430)
-
-    def execute(self, context):
-        return {"FINISHED"}
-
-    def draw(self, context):
-        from . import by_id
-
-        self.region = context.region_popup
-        self.layout.label(text=self.asset["name"], translate=False)
-        asset = by_id.get(self.asset_id, self.asset)
-        local = asset.get("local_variants", {})
-        can_download = asset.get("online") and poly_enabled(context)
-        index = poly_manifests.get(self.slug) if can_download else None
-        choices = polyhaven.resolutions(index, asset["section"]) if index else ()
-        missing = {}
-        for choice in sorted(set(local) | set(choices), key=lambda size: int(size[:-1])):
-            row = self.layout.row(align=True)
-            row.operator_context = "INVOKE_DEFAULT"
-            row.label(text=choice.upper())
-            if choice in local:
-                row.label(text="On Disk", icon="CHECKMARK")
-                info = row.operator("greybrowser.asset_info", text="", icon="INFO")
-                info.asset_id, info.resolution = self.asset_id, choice
-                row.operator_context = "EXEC_DEFAULT"
-                asset_actions.draw(row, asset, asset_actions.primary(asset), resolution=choice)
-                continue
-            try:
-                records = polyhaven.map_records(index, asset["section"], choice)
-                size = polyhaven.plan_size(records)
-            except (ValueError, TypeError, KeyError):
-                row.label(text="Unavailable")
-                continue
-            row.label(text=polyhaven.format_bytes(size))
-            info = row.operator("greybrowser.poly_download_files", text="", icon="INFO")
-            info.asset_id, info.resolution = self.asset_id, choice
-            row.operator_context = "EXEC_DEFAULT"
-            if choice in polyhaven.DOWNLOAD_RESOLUTIONS:
-                missing[choice] = size
-            op = row.operator("greybrowser.poly_start", text="Download", icon="IMPORT")
-            op.asset_id = self.asset_id
-            op.resolution = choice
-            op.mode = ""
-            op.projection = ""
-        if can_download and index is None:
-            self.layout.label(text=self.error or "Checking available resolutions…", translate=False)
-        elif not local and not choices:
-            self.layout.label(text="No resolution information")
-        if len(missing) > 1:
-            op = self.layout.operator("greybrowser.poly_start",
-                                      text=f"Download All Missing · {polyhaven.format_bytes(sum(missing.values()))}",
-                                      icon="IMPORT")
-            op.asset_id = self.asset_id
-            op.resolution = "ALL"
-            op.mode = ""
-            op.projection = ""
-
-
-class GREYBROWSER_OT_PolyDownloadFiles(bpy.types.Operator):
-    bl_idname = "greybrowser.poly_download_files"
-    bl_label = "Download Files"
-    bl_options = {"INTERNAL"}
-    asset_id: StringProperty()
-    resolution: StringProperty()
-
-    def invoke(self, context, event):
-        from . import by_id
-
-        asset = by_id.get(self.asset_id)
-        if not asset or not asset.get("polyhaven_slug"):
-            return {"CANCELLED"}
-        index = poly_manifests.get(asset["polyhaven_slug"])
-        try:
-            self.records = polyhaven.map_records(index or {}, asset["section"], self.resolution)
-        except (ValueError, KeyError, TypeError):
-            return {"CANCELLED"}
-        self.name = asset["name"]
-        return context.window_manager.invoke_popup(self, width=560)
-
-    def draw(self, context):
-        self.layout.label(text=f"{self.name} · {self.resolution.upper()}", translate=False)
-        for role, (name, record) in self.records.items():
-            row = self.layout.row(align=True)
-            row.label(text=role)
-            row.label(text=name, translate=False)
-            row.label(text=polyhaven.format_bytes(record["size"]))
 
 
 class GREYBROWSER_OT_PolyImportPick(bpy.types.Operator):
@@ -531,8 +399,6 @@ def reset():
 
 classes = (GREYBROWSER_OT_PolyStart,
            GREYBROWSER_OT_PolyCancel,
-           GREYBROWSER_OT_PolyChoose,
-           GREYBROWSER_OT_PolyDownloadFiles,
            GREYBROWSER_OT_PolyImportPick,
            GREYBROWSER_OT_PolyImportReview,
            GREYBROWSER_OT_PolyImportCancel)

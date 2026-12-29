@@ -1,4 +1,4 @@
-"""Text selection and editing for the experimental browser search field."""
+"""Text selection and editing for the GPU browser search field."""
 
 from bisect import bisect_left
 import re
@@ -58,6 +58,16 @@ class SearchField:
             self.following.clear()
             state.search = updated
         self.anchor = self.caret = min(first+len(text), len(updated))
+
+    def clear(self, state):
+        if not self.focused:
+            self.previous.clear()
+            self.following.clear()
+            self.anchor = self.caret = len(state.search)
+        self.replace(state, 0, len(state.search), "")
+        self.focused = True
+        self.dragging = False
+        self.offset = 0
 
     @staticmethod
     def word_edge(text, cursor, forward):

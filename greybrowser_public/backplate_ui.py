@@ -4,11 +4,10 @@ from pathlib import Path
 from threading import Event
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, StringProperty
+from bpy.props import BoolProperty, StringProperty
 
 from . import backplate_assets, backplates, polyhaven, shader
 
-catalogs = {}
 
 
 def renderer(scene):
@@ -17,11 +16,6 @@ def renderer(scene):
 
 def available(asset):
     return asset and asset.get("section") == "hdris" and asset.get("_source") == "POLYHAVEN" and asset.get("polyhaven_slug")
-
-
-def draw_action(layout, asset):
-    if slug := available(asset):
-        layout.operator("greybrowser.backplates", text="Backplates…", icon="IMAGE_DATA").slug = slug
 
 
 class BackplateJob:
@@ -58,129 +52,6 @@ class BackplateJob:
         except (OSError, RuntimeError, ValueError) as error:
             self.report({"WARNING"}, str(error))
             return {"CANCELLED"}
-
-
-class GREYBROWSER_OT_Backplates(BackplateJob, bpy.types.Operator):
-    bl_idname = "greybrowser.backplates"
-    bl_label = "Poly Haven Backplates"
-    bl_options = {"INTERNAL"}
-    slug: StringProperty(options={"SKIP_SAVE"})
-
-    def invoke(self, context, event):
-        return self.execute(context)
-
-    def execute(self, context):
-        from .polyhaven_browser import poly_cache, poly_enabled
-
-        if not renderer(context.scene):
-            self.report({"WARNING"}, "Switch the scene to Cycles or Octane to use a backplate")
-            return {"CANCELLED"}
-        self.report({"INFO"}, "Looking up Poly Haven backplates. Esc to cancel")
-        return self.begin(context, backplate_assets.list_photos, self.slug, poly_cache() / "backplate-previews",
-                          poly_enabled(context))
-
-    def finish(self, context, rows):
-        if not rows:
-            from .polyhaven_browser import poly_enabled
-
-            message = ("Poly Haven has no backplates for this HDRI" if poly_enabled(context)
-                       else "No cached backplates. Enable Poly Haven online access to look up photos")
-            self.report({"INFO"}, message)
-            return {"CANCELLED"}
-        catalogs[self.slug] = rows
-        bpy.ops.greybrowser.backplate_picker("INVOKE_DEFAULT", slug=self.slug)
-        return {"FINISHED"}
-
-
-def choices(self, _context):
-    return getattr(self, "items", ())
-
-
-class GREYBROWSER_OT_BackplatePicker(bpy.types.Operator):
-    bl_idname = "greybrowser.backplate_picker"
-    bl_label = "Poly Haven Backplates"
-    bl_options = {"INTERNAL"}
-    slug: StringProperty(options={"SKIP_SAVE"})
-    photo: EnumProperty(name="Photo", items=choices, options={"SKIP_SAVE"})
-    mode: EnumProperty(name="Action", options={"SKIP_SAVE"}, items=(
-        ("ADD", "Add Backplate", "Keep the earlier setup available in World Properties"),
-        ("REPLACE", "Replace Backplate", "Swap the active image and keep its framing adjustments"),
-    ))
-
-    def invoke(self, context, event):
-        self.rows = catalogs.pop(self.slug, [])
-        if not self.rows:
-            return {"CANCELLED"}
-        self.items = [(str(index), name, polyhaven.format_bytes(record["size"]))
-                      for index, (name, record, _) in enumerate(self.rows)]
-        self.photo = "0"
-        self.previews = {}
-        self.region = None
-        self.jobs = {}
-        return context.window_manager.invoke_props_dialog(self, width=530, confirm_text="Apply Backplate")
-
-    def preview_ready(self):
-        if not self.region:
-            return None
-        if any(future.done() for path, future in self.jobs.items() if path not in self.previews):
-            for path, future in self.jobs.items():
-                if future.done():
-                    self.previews[path] = not future.cancelled() and future.exception() is None
-            try:
-                self.region.tag_refresh_ui()
-            except ReferenceError:
-                self.region = None
-        return .25 if any(not future.done() for future in self.jobs.values()) else None
-
-    def draw(self, context):
-        from .polyhaven_browser import poly_enabled
-        from . import background, load_preview
-
-        self.region = context.region_popup
-        layout = self.layout
-        layout.prop(self, "photo")
-        name, record, path = self.rows[int(self.photo)]
-        preview = load_preview(path) if path.is_file() else None
-        if preview:
-            layout.template_icon(icon_value=preview.icon_id, scale=12)
-        elif poly_enabled(context):
-            if path not in self.jobs:
-                self.jobs[path] = background.submit(backplate_assets.fetch_preview, self.slug, name, record, path,
-                                                     previews=True)
-                background.watch(self.preview_ready, .25)
-            layout.label(text="Loading preview…" if path not in self.previews else "Preview unavailable")
-        layout.label(text=f"Full photo · {polyhaven.format_bytes(record['size'])}")
-        layout.label(text="Powered by Poly Haven")
-        world = context.scene.world
-        plate = None
-        if world and world.use_nodes:
-            try:
-                engine = renderer(context.scene)
-                plate = backplates.active_photo(backplates.target(world.node_tree, context.scene, engine), engine)
-            except ValueError as error:
-                layout.label(text=str(error), icon="INFO")
-        if plate:
-            layout.prop(self, "mode", expand=True)
-        if context.scene.render.film_transparent:
-            layout.label(text="Film Transparent hides the camera background", icon="INFO")
-
-    def cancel(self, context):
-        from . import background
-
-        if hasattr(self, "jobs"):
-            for future in self.jobs.values():
-                future.cancel()
-            background.stop_watching(self.preview_ready)
-            self.region = None
-
-    def execute(self, context):
-        if not hasattr(self, "rows"):
-            return {"CANCELLED"}
-        name, record, _ = self.rows[int(self.photo)]
-        self.cancel(context)
-        bpy.ops.greybrowser.download_backplate("INVOKE_DEFAULT", slug=self.slug, digest=record["md5"],
-            replace=self.mode == "REPLACE", name=name, url=record["url"], size=str(record["size"]))
-        return {"FINISHED"}
 
 
 class GREYBROWSER_OT_DownloadBackplate(BackplateJob, bpy.types.Operator):
@@ -294,5 +165,5 @@ class GREYBROWSER_PT_Backplates(bpy.types.Panel):
                         layout.prop(socket, "default_value", text=label)
 
 
-classes = (GREYBROWSER_OT_Backplates, GREYBROWSER_OT_BackplatePicker, GREYBROWSER_OT_DownloadBackplate,
+classes = (GREYBROWSER_OT_DownloadBackplate,
            GREYBROWSER_OT_ApplyBackplate, GREYBROWSER_OT_ActivateBackplate, GREYBROWSER_PT_Backplates)

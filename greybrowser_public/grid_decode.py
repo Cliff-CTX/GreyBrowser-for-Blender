@@ -1,6 +1,7 @@
 """Prepare nearby GPU grid images in an isolated background Blender."""
 
 from collections import OrderedDict
+from dataclasses import dataclass
 import atexit
 import json
 import os
@@ -14,6 +15,13 @@ from .grid_decode_worker import HEADER, MAX_EDGE
 
 BATCH_SIZE = 8
 CACHE_SIZE = 32
+
+
+@dataclass(frozen=True)
+class DetailRequest:
+    path: Path
+    stamp: tuple
+    edge: int
 
 
 class GridDecoder:
@@ -53,10 +61,11 @@ class GridDecoder:
         if not batch or (self.process is None and not self.start(binary)):
             return
         self.pending = batch[:BATCH_SIZE]
-        self.deadline = monotonic() + 8.0
+        self.deadline = monotonic() + (30 if isinstance(batch[0], DetailRequest) else 8)
         try:
             draft = self.request.with_suffix(".tmp")
-            draft.write_text(json.dumps([str(file.path) for file in self.pending]), encoding="utf-8")
+            paths = [[str(f.path), f.edge] if isinstance(f, DetailRequest) else str(f.path) for f in self.pending]
+            draft.write_text(json.dumps(paths), encoding="utf-8")
             draft.replace(self.request)
         except OSError:
             self.close()
@@ -76,12 +85,17 @@ class GridDecoder:
                         if len(self.failed) < 128:
                             self.failed.add(file)
                         continue
-                    if max(width, height) > MAX_EDGE:
+                    if max(width, height) > (file.edge if isinstance(file, DetailRequest) else MAX_EDGE):
                         raise ValueError("Invalid thumbnail dimensions")
                     pixels = stream.read(width*height*4)
                     if len(pixels) != width*height*4:
                         raise ValueError("Incomplete thumbnail data")
                     self.ready[file] = (width, height, pixels)
+                    if isinstance(file, DetailRequest) and file.edge > MAX_EDGE:
+                        # Rapid arrow navigation can leave discarded large replies in this shared queue.
+                        for old in tuple(self.ready):
+                            if old != file and isinstance(old, DetailRequest) and old.edge > MAX_EDGE:
+                                del self.ready[old]
                     if len(self.ready) > CACHE_SIZE:
                         self.ready.popitem(last=False)
             self.reply.unlink()

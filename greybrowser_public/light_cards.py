@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 
 import bpy
+import bmesh
+from math import radians
 from bpy.props import BoolProperty, PointerProperty, StringProperty
 import gpu
 from gpu_extras.batch import batch_for_shader
@@ -12,11 +14,14 @@ from .control_binding import Control
 
 
 TAG = "greybrowser_light_card"
+SPHERE_TAG = "greybrowser_hdri_sphere"
+PRESETS = [("REFLECT", "Reflections Only"), ("BOTH", "Lighting + Reflections"), ("LIGHT", "Lighting Only")]
 MESH_TAG = "greybrowser_mesh_light_card"
 AIM_NAME = "GreyBrowser Aim"
 IMAGE_NODES = {"ShaderNodeTexImage", "OctaneRGBImage"}
 FIELDS = {"CardPower": "Power", "CardWidth": "Width", "CardHeight": "Height", "CardTemperature": "Temperature (K)"}
 guide_handler = None
+FIELDS.update(SphereRotation="Rotation", SphereTilt="Tilt", SphereStrength="Strength")
 guide_shader = None
 
 
@@ -36,7 +41,23 @@ def card_owner(obj):
 
 
 def is_card(obj):
-    return bool(map_node(card_owner(obj)))
+    return bool(map_node(card_owner(obj))) and not obj.get(SPHERE_TAG)
+
+
+def is_sphere(obj):
+    return bool(obj and obj.get(SPHERE_TAG) and map_node(card_owner(obj)))
+
+
+def sphere_preset(controls):
+    flags = {key: getattr(data, attr) for key, (data, attr) in controls.toggles.items()}
+    return next((label for key, label in PRESETS
+                 if flags.get("Diffuse") == (key != "REFLECT") and flags.get("Reflections") == (key != "LIGHT")), "Custom")
+
+
+def set_preset(controls, key):
+    for name, enabled in (("Diffuse", key != "REFLECT"), ("Reflections", key != "LIGHT")):
+        data, attr = controls.toggles[name]
+        setattr(data, attr, enabled)
 
 
 def card_emission(image):
@@ -61,7 +82,8 @@ def controls_for(obj):
     mesh = obj.type == "MESH"
     octane = image.bl_idname == "OctaneRGBImage"
     fields, toggles, shapes = {}, {}, []
-    if hasattr(obj, "greybrowser_light_guide"):
+    sphere = bool(obj.get(SPHERE_TAG))
+    if not sphere and hasattr(obj, "greybrowser_light_guide"):
         toggles["Guide"] = (obj, "greybrowser_light_guide")
     if octane:
         if hasattr(getattr(obj, "octane", None), "camera_visibility"):
@@ -87,7 +109,21 @@ def controls_for(obj):
                 property = owner.bl_rna.properties["temperature"]
                 fields["CardTemperature"] = Control(owner, "temperature",
                                                     minimum=property.hard_min, maximum=property.hard_max)
-    if mesh:
+    if sphere:
+        if "CardPower" in fields:
+            fields["SphereStrength"] = fields.pop("CardPower")
+        if octane:
+            emission = card_emission(image)
+            diffuse = emission.inputs.get("Visible on diffuse") if emission and owner.is_editable else None
+            if diffuse and not diffuse.is_linked:
+                toggles["Diffuse"] = (diffuse, "default_value")
+        else:
+            toggles["Diffuse"] = (obj, "visible_diffuse")
+        if obj.rotation_mode not in {"QUATERNION", "AXIS_ANGLE"}:
+            for axis, key in ((2, "SphereRotation"), (0, "SphereTilt")):
+                if not obj.lock_rotation[axis]:
+                    fields[key] = Control(obj, "rotation_euler", axis, factor=radians(1))
+    elif mesh:
         for axis, key in enumerate(("CardWidth", "CardHeight")):
             if not obj.lock_scale[axis]:
                 fields[key] = Control(obj, "scale", axis, factor=-1 if obj.scale[axis] < 0 else 1, minimum=.0001)
@@ -112,7 +148,11 @@ class GREYBROWSER_OT_LightCardSetting(bpy.types.Operator):
         controls = controls_for(obj)
         if not controls:
             return {"CANCELLED"}
-        if self.setting == "Shape" and self.value in {value for value, _ in controls.shapes}:
+        if self.setting == "SpherePreset" and is_sphere(obj) and self.value in dict(PRESETS):
+            if not {"Diffuse", "Reflections"} <= controls.toggles.keys():
+                return {"CANCELLED"}
+            set_preset(controls, self.value)
+        elif self.setting == "Shape" and self.value in {value for value, _ in controls.shapes}:
             if obj.data.shape == self.value:
                 return {"CANCELLED"}
             obj.data.shape = self.value
@@ -347,8 +387,76 @@ def create(context, name, bitmap, shape, renderer="CYCLES"):
     return place_card(context, obj)
 
 
+def create_sphere(context, name, bitmap, renderer):
+    if not context.collection or not context.collection.is_editable:
+        raise ValueError("Select an editable collection")
+    octane = renderer == "OCTANE"
+    if octane and not bpy.types.Node.bl_rna_get_subclass_py("OctaneTextureEmission"):
+        raise ValueError("Enable OctaneRender to create an Octane HDRI sphere")
+    selected = list(context.selected_objects)
+    center = context.scene.cursor.location.copy()
+    if selected:
+        center = sum((item.matrix_world.translation for item in selected), Vector()) / len(selected)
+    label = "HDRI Sphere · " + name
+    mesh = bpy.data.meshes.new(label)
+    obj = bpy.data.objects.new(label, mesh)
+    material = bpy.data.materials.new(label)
+    try:
+        bm = bmesh.new()
+        try:
+            bm.loops.layers.uv.new("UVMap")
+            radius = 1.5 / context.scene.unit_settings.scale_length
+            bmesh.ops.create_uvsphere(bm, u_segments=96, v_segments=48, radius=radius, calc_uvs=True)
+            bmesh.ops.reverse_faces(bm, faces=list(bm.faces))
+            for face in bm.faces:
+                face.smooth = True
+            bm.to_mesh(mesh)
+        finally:
+            bm.free()
+        mesh.materials.append(material)
+        material[TAG] = obj[MESH_TAG] = obj[SPHERE_TAG] = True
+        material.use_nodes = True
+        tree = material.node_tree
+        tree.nodes.clear()
+        if octane:
+            octane_graph(tree, bitmap, mesh=True)
+            emission = card_emission(map_node(material))
+            emission.inputs["Visible on scattering volumes"].default_value = False
+            obj.octane.camera_visibility = False
+            obj.octane.shadow_visibility = False
+        else:
+            image = tree.nodes.new("ShaderNodeTexImage")
+            image[TAG] = True
+            image.image = bitmap
+            emission = tree.nodes.new("ShaderNodeEmission")
+            emission.location.x = 320
+            output = tree.nodes.new("ShaderNodeOutputMaterial")
+            output.location.x = 540
+            tree.links.new(image.outputs["Color"], emission.inputs["Color"])
+            tree.links.new(emission.outputs[0], output.inputs["Surface"])
+        obj.visible_camera = obj.visible_shadow = False
+        obj.visible_transmission = obj.visible_volume_scatter = False
+        obj.display_type = "WIRE"
+        obj.location = center
+        controls = controls_for(obj)
+        if not controls or not {"Diffuse", "Reflections"} <= controls.toggles.keys():
+            raise ValueError("This renderer lacks HDRI sphere visibility controls")
+        set_preset(controls, "REFLECT")
+        context.collection.objects.link(obj)
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        for item in selected:
+            item.select_set(False)
+        return obj
+    except Exception:
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+        bpy.data.materials.remove(material)
+        raise
+
+
 def replace(obj, bitmap):
-    if not is_card(obj) or not obj.is_editable:
+    if not map_node(card_owner(obj)) or not obj.is_editable:
         raise ValueError("Select a GreyBrowser light card to replace its map")
     owner = card_owner(obj)
     if obj.type == "MESH":
@@ -456,6 +564,22 @@ class GREYBROWSER_OT_LightClearAim(bpy.types.Operator):
 
 def draw_controls(layout, obj):
     image = map_node(card_owner(obj))
+    if is_sphere(obj):
+        controls = controls_for(obj)
+        if not controls:
+            return
+        if {"Diffuse", "Reflections"} <= controls.toggles.keys():
+            current = sphere_preset(controls)
+            for key, label in PRESETS:
+                op = layout.operator("greybrowser.light_card_setting", text=label, depress=current == label)
+                op.setting, op.value = "SpherePreset", key
+        for field, control in controls.fields.items():
+            layout.prop(control.data, control.attribute, index=control.axis if control.axis is not None else -1,
+                        text=FIELDS[field])
+        for label, (data, prop) in controls.toggles.items():
+            layout.prop(data, prop, text=label)
+        layout.prop(image, "image", text="HDRI")
+        return
     mesh = obj.type == "MESH"
     if image.bl_idname == "OctaneRGBImage":
         emission = card_emission(image)
@@ -496,28 +620,28 @@ def draw_controls(layout, obj):
 
 
 class GREYBROWSER_PT_LightCard(bpy.types.Panel):
-    bl_label = "GreyBrowser Light Card"
+    bl_label = "GreyBrowser Lighting"
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
     bl_context = "data"
 
     @classmethod
     def poll(cls, context):
-        return is_card(context.object)
+        return is_card(context.object) or is_sphere(context.object)
 
     def draw(self, context):
         draw_controls(self.layout, context.object)
 
 
 class GREYBROWSER_PT_LightCardViewport(bpy.types.Panel):
-    bl_label = "Light Card"
+    bl_label = "Lighting"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "GreyBrowser"
 
     @classmethod
     def poll(cls, context):
-        return is_card(context.object)
+        return is_card(context.object) or is_sphere(context.object)
 
     def draw(self, context):
         draw_controls(self.layout, context.object)

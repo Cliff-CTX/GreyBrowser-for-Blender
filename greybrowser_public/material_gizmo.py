@@ -36,13 +36,13 @@ class GREYBROWSER_OT_ActivateMaterialMapping(bpy.types.Operator):
         return self.activate(context, show_panel=True)
 
     def activate(self, context, *, show_panel):
-        from . import experimental_browser
+        from . import gpu_browser
 
         window, area = context.window, context.area
         if not window:
             return {"CANCELLED"}
         start_window = window
-        overlay = experimental_browser.sessions.get(window.as_pointer())
+        overlay = gpu_browser.sessions.get(window.as_pointer())
         if overlay and overlay.target:
             if overlay.check_window() is None:
                 return {"CANCELLED"}

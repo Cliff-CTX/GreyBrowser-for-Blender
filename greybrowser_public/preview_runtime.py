@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,24 @@ from . import jobs, local_sources, polyhaven, thumbnail
 
 
 THUMBNAIL_SOURCES = {"QUIXEL", "PBR", "POLYHAVEN"}
+DEFAULT_BATCH_SOURCES = ("PBR", "POLYHAVEN", "QUIXEL")
 MISSING_PREVIEW_TTL = 1.0
+
+
+def batch_sources(scope, enabled):
+    if scope == "ALL":
+        return tuple(source for source in DEFAULT_BATCH_SOURCES if source in enabled)
+    if scope in {"POLY_MATERIALS", "POLY_HDRIS"}:
+        return ("POLYHAVEN",)
+    return (scope,) if scope in THUMBNAIL_SOURCES else ()
+
+
+def worker_error(error):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"Thumbnail worker timed out after {error.timeout:g}s"
+    if isinstance(error, subprocess.CalledProcessError):
+        return f"Thumbnail worker exited with code {error.returncode}"
+    return f"Thumbnail worker failed: {error}"
 
 
 @dataclass(frozen=True)
@@ -55,7 +73,13 @@ def run_thumbnail_batch(binary, items, cancelled=None):
                         process.kill()
                 if process.returncode:
                     raise subprocess.CalledProcessError(process.returncode, command)
-        return json.loads(result.read_text(encoding='utf-8'))
+        rows = json.loads(result.read_text(encoding='utf-8'))
+        if (not isinstance(rows, list) or
+                any(not isinstance(row, list) or len(row) != 2 or not all(isinstance(v, str) for v in row)
+                    for row in rows) or
+                (len(rows) != len(items) and not (cancelled and cancelled.is_set()))):
+            raise ValueError("Incomplete thumbnail results")
+        return rows
 
 
 class PreviewRuntime:
@@ -72,7 +96,10 @@ class PreviewRuntime:
         self.failed_downloads = set()
         self.local_queue = OrderedDict()
         self.failed_local = set()
+        self.last_error = ""
+        self.retry_revision = 0
         self.local_batch = None
+        self.retry_local_batch = False
         self.manual_batch = None
         self.manual_waiting = False
         self.idle_after = 0.
@@ -116,6 +143,12 @@ class PreviewRuntime:
             return self.icons[name]
         except (OSError, RuntimeError):
             return None
+
+    def invalidate_icon(self, file):
+        name = str(file.path)
+        if self.icon_revisions.get(name) == file.revision:
+            # Keep the icon in the eviction queue until it is reloaded or evicted.
+            self.icon_revisions[name] = None
 
     def invalidate_paths(self):
         self.paths.clear()
@@ -164,11 +197,14 @@ class PreviewRuntime:
                             return existing
                     except OSError:
                         return existing
+                fallback = existing
+                if fallback is None and (legacy := thumbnail.legacy_destination(catalog.cache, asset, style)):
+                    fallback = self.reference(legacy)
                 if (fetch and catalog.reachable
-                        and (existing or asset["section"] == "materials")):
+                        and (fallback or asset["section"] == "materials")):
                     self.queue_local(path, ("generate", (catalog.root, catalog.cache, asset, style, False)))
-                if existing:
-                    return existing
+                if fallback:
+                    return fallback
         if name := asset.get("online_preview_name"):
             path = poly_cache() / "previews" / name
             if file := self.reference(path):
@@ -202,8 +238,12 @@ class PreviewRuntime:
         return .15 if self.downloads else None
 
     def retry_failures(self, source=None):
+        self.retry_revision += 1
+        self.last_error = ""
+        self.misses.clear()
         self.failed_downloads = {key for key in self.failed_downloads if source and key[0] != source}
         self.failed_local.clear()
+        self.retry_local_batch = self.local_batch is not None
 
     def cancel_downloads(self, source):
         for (kind, _), future in self.downloads.items():
@@ -260,11 +300,14 @@ class PreviewRuntime:
             self.local_batch = None
             try:
                 results = future.result()
-            except (OSError, ValueError, subprocess.SubprocessError):
-                results = [("", "Thumbnail worker failed")] * len(expected)
-            for target, (path, error) in zip(expected, results):
-                if error or (path and Path(path) != target):
-                    self.failed_local.add(target)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                results = [("", worker_error(error))] * len(expected)
+            if not self.retry_local_batch:
+                for target, (path, error) in zip(expected, results):
+                    if error or (path and Path(path) != target):
+                        self.failed_local.add(target)
+                        self.last_error = error or "Unexpected thumbnail location"
+            self.retry_local_batch = False
             self.publish(path for path, _ in results)
         if not self.local_queue:
             return None

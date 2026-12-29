@@ -259,7 +259,8 @@ def paint_lighting_slider(rect, field, fields, interface, scale, feedback):
     if span is None:
         return
     x, y, w, _ = rect
-    fraction = (value % span)/span if field == "WorldRotation" else max(0, min(1, value/span))
+    circular = field in {"WorldRotation", "SphereRotation", "SphereTilt"}
+    fraction = (value % span)/span if circular else max(0, min(1, value/span))
     if fraction:
         fill = tuple(widget.item) if widget else (.46,.42,.91,1)
         rectangle((x+1, y+1, (w-2)*fraction, 2*scale), fill)
@@ -337,19 +338,27 @@ def draw(*, through_panel=False):
     else:
         below_row_1_rects.pop(region_key, None)
     fields = lighting_controls.viewport_fields(context)
-    slider_rects = ()
+    slider_rects = {}
     if fields:
         x = pivot[0] if pivot is not None else viewport[0]/2
         bottom = row_top-2*row_height-4*scale if pivot is not None else 24*scale
         gap = 4*scale
-        widths = [max(118*scale, box_size(lighting_controls.viewport_label(field, fields)+"  -999.9 K", scale)[0])
-                  for field in fields]
-        slider_rects = position_row(x, bottom, widths, row_height, gap, viewport, bounds)
+        projection_fields = {"LightScaleU", "LightScaleV", "LightOffsetU", "LightOffsetV", "LightAngle"}
+        groups = ([field for field in fields if field not in projection_fields],
+                  [field for field in fields if field in projection_fields])
+        for index, group in enumerate(groups):
+            if not group:
+                continue
+            widths = [max(118*scale, box_size(lighting_controls.viewport_label(field, fields)+"  -999.9 K", scale)[0])
+                      for field in group]
+            row_y = bottom + index*(row_height+gap)*(1 if pivot is None else -1)
+            rectangles = position_row(x, row_y, widths, row_height, gap, viewport, bounds)
+            slider_rects.update(zip(group, rectangles))
     if slider_rects:
-        below_row_2_rects[region_key] = dict(zip(fields, slider_rects))
+        below_row_2_rects[region_key] = slider_rects
     else:
         below_row_2_rects.pop(region_key, None)
-    reserved = (*row_rects, *slider_rects, *(box for box in (link_rect, jog_rect, bounds) if box))
+    reserved = (*row_rects, *slider_rects.values(), *(box for box in (link_rect, jog_rect, bounds) if box))
     dot = drag_dot_bounds(pivot, extent, scale, viewport, reserved)
     if dot:
         drag_dots[region_key] = dot[:2]
@@ -380,7 +389,7 @@ def draw(*, through_panel=False):
         for label, button in zip(BELOW_ROW_1_LABELS, row_rects):
             paint_box(button, label, getattr(interface, "wcol_menu", None), scale)
         feedback = mapping_feedback.get(context.window.as_pointer()) if slider_rects else None
-        for field, slider in zip(fields, slider_rects):
+        for field, slider in slider_rects.items():
             paint_lighting_slider(slider, field, fields, interface, scale, feedback)
         if rect:
             paint_box(rect, cached[0], getattr(interface, "wcol_tooltip", None), scale)

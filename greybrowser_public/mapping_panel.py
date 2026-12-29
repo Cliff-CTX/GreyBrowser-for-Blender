@@ -6,10 +6,10 @@ from types import SimpleNamespace
 import bpy
 from bpy.props import BoolProperty
 
-from . import backplate_ui, backplates, gizmo_readout, light_cards, lighting_controls, world_mapping
+from . import backplate_ui, backplates, gizmo_readout, light_cards, light_projection, lighting_controls, world_mapping
 from . import material_adjust as adjust
 from .material_gizmo import MAPPING_MODES, activate_mapping_tool, mapping_tool_active
-from .experimental_browser import Canvas, inside
+from .gpu_browser import Canvas, inside
 from .theme import DEFAULT_PALETTE, palette_from
 
 
@@ -110,7 +110,10 @@ class MappingPanel(Canvas):
         card = self.card
         if not card:
             return []
-        rows = [("Light Card", "section", obj.name)]
+        sphere = light_cards.is_sphere(obj)
+        rows = [("HDRI Sphere" if sphere else "Light Card", "section", obj.name)]
+        if sphere and {"Diffuse", "Reflections"} <= card.toggles.keys():
+            rows.append(("Preset", "choice", ("SpherePreset", light_cards.sphere_preset(card), light_cards.PRESETS)))
         if card.shapes:
             current = next((name for value, name in card.shapes if value == obj.data.shape), obj.data.shape)
             rows.append(("Shape", "choice", ("LightShape", current, card.shapes)))
@@ -119,6 +122,10 @@ class MappingPanel(Canvas):
         if card.toggles:
             rows.append(("Light Options", "actions", [(name, "light_toggle", name, bool(getattr(data, prop)))
                                                       for name, (data, prop) in card.toggles.items()]))
+        if sphere:
+            image = card.image.image
+            rows.append(("HDRI", "section", image.name if image else "No Image"))
+            return rows
         rule = light_cards.aim_constraint(obj)
         target = rule.target.name if rule and rule.target else "Aim At…"
         aim = [(target, "light_action", "light_aim", bool(rule and rule.target)),
@@ -177,7 +184,19 @@ class MappingPanel(Canvas):
             if model.editable_height:
                 rows.append(("Displacement (mm)", "scalar", ("Height", model.displacement_mm, model.height_mixed)))
         show_material = bool(rows)
-        rows.extend(self.light_rows(context.object))
+        groups, projected = light_projection.selection(context)
+        if projected:
+            owner = context.object.data
+            image = light_projection.tagged(owner.node_tree, "image").image
+            label = "Light Projection" if len(groups) > 1 else "Spotlight Gobo" if owner.type == "SPOT" else "Area Light Map"
+            rows.append((label, "section", image.name if image else "No Image"))
+            values = [light_projection.controls(other) for other in groups if other != owner]
+            for field, control in projected.items():
+                value = control.get()
+                mixed = any(abs(other[field].get()-value) > 1e-6 for other in values)
+                rows.append((light_projection.FIELDS[field], "scalar", (field, value, mixed)))
+        else:
+            rows.extend(self.light_rows(context.object))
         if self.world:
             rows.append(("World Environment", "section", self.world.name))
             for field, label in (("WorldRotation", "Rotation"), ("WorldStrength", "Strength")):
@@ -347,7 +366,9 @@ class MappingPanel(Canvas):
         elif key == "option":
             option, token = value
             self.menu = None
-            if option == "LightShape":
+            if option == "SpherePreset":
+                bpy.ops.greybrowser.light_card_setting(setting=option, value=token)
+            elif option == "LightShape":
                 bpy.ops.greybrowser.light_card_setting(setting="Shape", value=token)
             elif option == "Backplate":
                 bpy.ops.greybrowser.activate_backplate(photo=token)

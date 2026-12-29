@@ -1,4 +1,4 @@
-"""Shared navigation and saved views for GreyBrowser's two interfaces."""
+"""Shared navigation and saved views for GreyBrowser."""
 
 from contextlib import contextmanager
 import json
@@ -7,7 +7,7 @@ import json
 ASSET_TABS = ("materials", "textures", "hdris", "lightmaps")
 LIBRARY_FIELDS = ("favorites_only", "poly_local_only")
 TAB_DEFAULTS = {"search": "", "category": "", "selected": "",
-                "page": 0, "scroll_asset": "", "scroll_index": 0}
+                "scroll_asset": "", "scroll_index": 0}
 
 
 def read_library_view(view):
@@ -23,7 +23,8 @@ def read_library_view(view):
         if isinstance(path, list) and path and path[-1] == "Area Light Maps":
             section = preferred = "lightmaps"
     if isinstance(tabs, dict):
-        tabs = {key: dict(tab) for key, tab in tabs.items() if key in ASSET_TABS and isinstance(tab, dict)}
+        tabs = {key: {k: tab[k] for k in TAB_DEFAULTS if k in tab}
+                for key, tab in tabs.items() if key in ASSET_TABS and isinstance(tab, dict)}
     else:
         tabs = {section: {key: view[key] for key in TAB_DEFAULTS if key in view}} if section in ASSET_TABS else {}
     return {**{key: view.get(key, False) for key in LIBRARY_FIELDS},
@@ -118,7 +119,7 @@ class BrowserState:
     def reset_results(self, state):
         with self.batch():
             state.scroll_asset = state.selected = ""
-            state.scroll_index = state.page = 0
+            state.scroll_index = 0
 
     def set_category(self, state, value):
         with self.batch():

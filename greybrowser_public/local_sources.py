@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -44,13 +45,11 @@ def bridge_root(folder):
 
 
 def recognize_library_folder(folder):
-    """Return a provider and root when the folder has one clear signature."""
     bridge = bridge_root(folder)
     try:
-        quixel = (bridge / "Downloaded" / "assetsData.json").is_file()
+        return ("QUIXEL", bridge) if (bridge / "Downloaded" / "assetsData.json").is_file() else None
     except OSError:
-        quixel = False
-    return ("QUIXEL", bridge) if quixel else None
+        return None
 
 
 def local_path(root, relative):
@@ -295,7 +294,7 @@ def bridge_map_metadata(data):
     return result
 
 
-def resolve_bridge(root, asset, requested):
+def resolve_bridge(root, asset, requested, *, source_maps=False):
     sidecar = local_path(root, asset["sidecar"])
     metadata = bridge_map_metadata(json.loads(sidecar.read_text(encoding="utf-8-sig")))
     choices = defaultdict(list)
@@ -327,7 +326,10 @@ def resolve_bridge(root, asset, requested):
     if other_sizes:
         note = ", ".join(filter(None, (note, "some maps " + "/".join(f"{size}K" for size in other_sizes))))
     spaces = {role: space for role, (_, _, space) in resolved.items() if isinstance(space, str)}
-    return material_maps({role: entry[0] for role, entry in resolved.items()}, spaces, note)
+    maps = {role: entry[0] for role, entry in resolved.items()}
+    if source_maps:
+        return [], maps, {}, spaces, note
+    return material_maps(maps, spaces, note)
 
 
 def material_maps(maps, spaces=None, note=""):

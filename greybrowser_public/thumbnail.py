@@ -38,6 +38,17 @@ def destination(cache, asset, style, *, size=SIZE):
     return cache / f"generated-v{VERSION}" / f"{style.lower()}-{digest}.png"
 
 
+def legacy_destination(cache, asset, style):
+    if asset["section"] == "materials":
+        source = asset.get("files", {}).get("Base Color") or asset.get("source_file")
+    else:
+        source, style = asset.get("image"), "FLAT"
+    if source:
+        digest = hashlib.sha256(f"{source}:{style}".encode()).hexdigest()[:24]
+        return cache / "generated-v1" / f"{style.lower()}-{digest}.png"
+    return None
+
+
 def source_stamp(root, asset, sphere, maps=None):
     names = {source_name(asset), asset.get("source_file")}
     if asset["section"] == "materials":
@@ -77,17 +88,13 @@ def png_metadata(path):
         return None
 
 
-def owns_png(path):
-    return png_metadata(path) is not None
-
-
 def current(root, asset, output):
     metadata = png_metadata(output)
     return bool(metadata and metadata.get("version") == VERSION
                 and metadata.get("inputs") == source_stamp(root, asset, metadata.get("style") == "SPHERE"))
 
 
-def candidates(libraries, style, allow_hdr, *, overwrite=False):
+def candidates(libraries, style, allow_hdr, overwrite=False):
     result = []
     errors = []
     for source, root, cache, sections, mode, excluded in libraries:

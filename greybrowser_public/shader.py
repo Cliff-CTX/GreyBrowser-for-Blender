@@ -133,6 +133,12 @@ def material_signature(root, asset, settings, maps, channels=None, spaces=None):
     return json.dumps((source, projection))
 
 
+def has_surface(tree, renderer):
+    output = tree.get_output_node("CYCLES" if renderer == "CYCLES" else "ALL")
+    surface = output.inputs.get("Surface") if output else None
+    return bool(surface and surface.is_linked)
+
+
 def reusable_material(scene, asset, maps, settings, signature, renderer="CYCLES", *,
                       required_tags=(), octane_model="UNIVERSAL"):
     for material in bpy.data.materials:
@@ -150,7 +156,7 @@ def reusable_material(scene, asset, maps, settings, signature, renderer="CYCLES"
         nodes = material.node_tree.nodes
         stored_signature = material.get("greybrowser_signature")
         if stored_signature is not None:
-            if stored_signature != signature:
+            if stored_signature != signature or not has_surface(material.node_tree, renderer):
                 continue
             if renderer == "CYCLES" and maps and settings.mapping == "SHARED":
                 if not any(node.type == "TEX_COORD" and node.object and
@@ -192,7 +198,8 @@ def reusable_material(scene, asset, maps, settings, signature, renderer="CYCLES"
         if settings.mapping != "UV" and any(node.projection != "BOX" or
                 node.projection_blend != settings.blend for node in textures):
             continue
-        return material
+        if has_surface(material.node_tree, renderer):
+            return material
     return None
 
 
@@ -604,4 +611,3 @@ def build_shader(tree, scene, asset, paths, settings, paste=False, *, maps=None,
         links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
         if displacement:
             links.new(displacement.outputs["Displacement"], output.inputs["Displacement"])
-

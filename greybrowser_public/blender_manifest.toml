@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "greybrowser_public"
-version = "0.1.192"
+version = "0.1.209"
 name = "GreyBrowser"
 tagline = "Browse and import local materials, textures, and lighting"
 maintainer = "GreyBrowser contributors"
@@ -14,4 +14,4 @@ network = "Download assets, previews, and GreyBrowser updates"
 files = "Read asset libraries and save downloads and previews"
 
 [build]
-paths_exclude_pattern = ["__pycache__/", "*.pyc"]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", "studio_*.json"]

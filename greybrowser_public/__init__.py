@@ -7,7 +7,6 @@ import os
 import subprocess
 from pathlib import Path
 from itertools import islice
-import textwrap
 from threading import Event
 import tomllib
 from types import SimpleNamespace
@@ -17,18 +16,17 @@ import bpy
 import bpy.utils.previews
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 
-from . import (asset_actions, asset_records, browser_state, generated_tags, image_info, jobs, library, light_cards, local_sources, material_adjust,
+from . import (asset_actions, asset_records, browser_state, generated_tags, source_maps, jobs, library, light_cards, local_sources, material_adjust,
                octane_shader, polyhaven_browser, shader, texture_repair, thumbnail, updates)
-from . import gallery_ui, backplate_ui, experimental_browser, gizmo_readout, mapping_panel, material_gizmo, materialx_import, native_list, theme
+from . import backplate_ui, browser_menus, gpu_browser, gizmo_readout, mapping_panel, material_gizmo, materialx_import, theme
+from . import popup_layout, settings as settings_ui
 from .catalog_lifecycle import CatalogLifecycle, catalog_cache
 from .favorite_store import FavoriteStore, STORE_ERRORS
-from .preview_runtime import PreviewRuntime, THUMBNAIL_SOURCES
+from .preview_runtime import PreviewRuntime, THUMBNAIL_SOURCES, batch_sources, worker_error
 
-last_card_click = None
 
 LIBRARY_ROOTS = {"QUIXEL": "quixel_folder", "PBR": "pbr_folder", "POLYHAVEN": "polyhaven_folder"}
-LIBRARY_LABELS = {"ALL": "All Libraries", "QUIXEL": "Quixel",
-                  "PBR": "Custom PBR", "POLYHAVEN": "Poly Haven"}
+LIBRARY_LABELS = {"ALL": "All Libraries", "QUIXEL": "Quixel", "PBR": "Custom PBR", "POLYHAVEN": "Poly Haven"}
 SOURCE_ITEMS = [(key, label, "", 0, number) for number, (key, label) in enumerate(LIBRARY_LABELS.items(), start=1)]
 LIBRARY_TOGGLES = [(key, LIBRARY_LABELS[key], "", 0, 1 << index) for index, key in enumerate(LIBRARY_ROOTS)]
 enabled_sources = set(LIBRARY_ROOTS)
@@ -188,9 +186,12 @@ def redraw():
                 region.tag_redraw()
 
 
-def refresh_open_browsers():
-    for overlay in experimental_browser.sessions.values():
-        overlay.redraw()
+def refresh_open_browsers(notice=None):
+    for overlay in gpu_browser.sessions.values():
+        if notice:
+            overlay.show_material_notice(notice)
+        else:
+            overlay.redraw()
 
 
 def sync_shared_favorites(*, migrate=False):
@@ -230,7 +231,7 @@ def set_assets(entries):
     global assets, by_id, shared_favorite_aliases
     if preview_cache:
         preview_cache.invalidate_paths()
-    catalog_search.replace(entries, LIBRARY_LABELS if catalog_source == "ALL" else None)
+    catalog_search.replace(entries, LIBRARY_LABELS if catalog_source == "ALL" else None, {})
     assets = entries
     asset_sections.clear()
     asset_sections.update(asset["section"] for asset in entries)
@@ -320,6 +321,7 @@ def update_tag_index(self, context):
     tag_error = " · ".join(errors)
     if changed:
         update_tag_search(context)
+    return changed
 
 
 def update_catalog_status():
@@ -433,7 +435,7 @@ def ensure_index(context, refresh=False, republish=False, source_filter="", *, a
 
 
 def poll_library_refresh():
-    if not preferences(bpy.context).auto_rescan_libraries or not browser_is_open():
+    if preferences(bpy.context).scan_policy != "WATCH" or not browser_is_open():
         stop_library_refresh()
         return None
     ensure_index(bpy.context, all_libraries=True, check_online=False)
@@ -456,39 +458,43 @@ def stop_library_refresh():
 
 
 def browser_is_open():
-    if experimental_browser.sessions:
-        return True
-    context = bpy.context
-    addon = context.preferences.addons.get(PACKAGE)
-    if not context.window_manager or not addon or not (addon.preferences.browser_mode == "NATIVE"
-                                                       or addon.preferences.compact_grid):
-        return False
-    return any(region.type == "UI" and region.active_panel_category == "GreyBrowser"
-               for window in context.window_manager.windows
-               for area in window.screen.areas if area.type in {"VIEW_3D", "NODE_EDITOR"}
-               and area.spaces.active.show_region_ui
-               for region in area.regions)
+    return bool(gpu_browser.sessions)
 
 
 def browser_closed():
     if not browser_is_open():
+        background.stop_watching(warm_search)
         stop_library_refresh()
+
+
+scanned_once = False
+
+
+def scan_first_open():
+    global scanned_once
+    if not scanned_once and preferences(bpy.context).scan_policy == "ONCE" and browser_is_open():
+        scanned_once = True
+        ensure_index(bpy.context, refresh=True, all_libraries=True, check_online=False)
 
 
 def auto_rescan_changed(self, context):
-    if self.auto_rescan_libraries and browser_is_open():
-        background.watch(poll_library_refresh, 0.2)
-    elif not self.auto_rescan_libraries:
+    if self.scan_policy != "WATCH":
         stop_library_refresh()
+    if browser_is_open():
+        schedule_scans(self)
+
+
+def schedule_scans(prefs):
+    if prefs.scan_policy == "WATCH":
+        background.watch(poll_library_refresh, .2)
+    elif prefs.scan_policy == "ONCE" and not scanned_once:
+        background.watch(scan_first_open, .1)
 
 
 @bpy.app.handlers.persistent
 def cancel_file_jobs(_unused):
-    global thumbnail_batch, thumbnail_status, last_card_click
-    last_card_click = None
-    native_list.reset()
-    background.stop_watching(native_list.refresh)
-    experimental_browser.close_all()
+    global thumbnail_batch, thumbnail_status
+    gpu_browser.close_all()
     mapping_panel.close_all()
     gizmo_readout.clear()
     material_adjust.mapping_feedback.clear()
@@ -504,7 +510,6 @@ def cancel_file_jobs(_unused):
         background.stop_watching(generate_next_thumbnail)
         thumbnail_batch = None
         thumbnail_status = ""
-    gallery_ui.close_galleries()
 
 
 class GREYBROWSER_OT_ExportTaggingSample(bpy.types.Operator):
@@ -554,7 +559,7 @@ class GREYBROWSER_OT_ExportTaggingSample(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def queue_primary_action(context, asset, mode=None, *, projection="", on_failure=None):
+def queue_primary_action(context, asset, mode=None, *, projection="", resolution="", on_failure=None):
     # Run outside the card click operator so Blender records the scene action's Undo step.
     window, area = context.window, context.area
     region = next((item for item in area.regions if item.type == "WINDOW"), None) if area else None
@@ -578,7 +583,7 @@ def queue_primary_action(context, asset, mode=None, *, projection="", on_failure
                 failed("This asset is no longer in the current library.")
                 return
             with bpy.context.temp_override(window=window, area=area, region=region):
-                result = asset_actions.run(current, mode or asset_actions.primary(current).mode, projection)
+                result = asset_actions.run(current, mode or asset_actions.primary(current).mode, projection, resolution)
             if "CANCELLED" in result:
                 failed("The asset action was cancelled. Check the selection and asset files.")
         except RuntimeError as error:
@@ -589,28 +594,9 @@ def queue_primary_action(context, asset, mode=None, *, projection="", on_failure
     background.watch(apply, 0.0)
 
 
-def draw_poly_download(layout, asset, icon_only=False):
-    row = layout.row(align=True)
-    row.operator_context = "INVOKE_DEFAULT"
-    row.operator("greybrowser.poly_choose", text="" if icon_only else "Download…",
-                 icon="IMPORT", emboss=not icon_only).asset_id = asset["_key"]
-
-
-def draw_card_info(layout, asset):
-    row = layout.row(align=True)
-    row.alignment = "LEFT"
-    row.operator_context = "INVOKE_DEFAULT"
-    row.operator("greybrowser.preview", text="", icon="INFO", emboss=False).asset_id = asset["_key"]
-    if asset.get("remote"):
-        op = row.operator("greybrowser.poly_start", text="", icon="IMPORT", emboss=False)
-        op.asset_id = asset["_key"]
-        op.mode = op.projection = op.resolution = ""
-
-
 POPUP_FIELDS = ("icon_size", "mapping", "scale", "blend", "rotation", "offset", "advanced")
 browser_view = browser_state.BrowserState()
-active_browser_mode = "GPU"
-interface_views = {}
+library_sizes = {}
 popup_path = None
 custom_image_path = None
 pending_settings = None
@@ -633,33 +619,59 @@ def remember_popup(state, _context):
     pending_settings = {key: list(getattr(state, key)) if key in ("rotation", "offset")
                         else getattr(state, key) for key in POPUP_FIELDS}
     view = browser_view.snapshot(state)
-    interface_views[active_browser_mode] = {key: view[key] for key in ("source", "libraries")}
-    pending_settings.update(view, interfaces=interface_views.copy())
-    if experimental_browser.saved_layout:
-        pending_settings["experimental_layout"] = experimental_browser.saved_layout.copy()
+    pending_settings.update(view, library_sizes=library_sizes.copy())
+    if gpu_browser.saved_layout:
+        pending_settings["browser_layout"] = gpu_browser.saved_layout.copy()
     if mapping_panel.saved_layout:
         pending_settings["mapping_layout"] = mapping_panel.saved_layout.copy()
+    if popup_layout.layouts:
+        pending_settings["native_popup_layouts"] = popup_layout.layouts.copy()
     background.watch(flush_popup_settings, 0.35, persistent=True)
 
 
+def restore_thumbnail_sizes(state, prefs, sizes, fallback):
+    prop = state.bl_rna.properties["icon_size"]
+    library_sizes.clear()
+    if isinstance(sizes, dict):
+        library_sizes.update((key, size) for key, size in sizes.items()
+                             if key in LIBRARY_LABELS and type(size) is int
+                             and prop.hard_min <= size <= prop.hard_max)
+    if type(fallback) is not int:
+        fallback = prop.default
+    state.icon_size = fallback if prefs.shared_size else library_sizes.get(state.source, fallback)
+
+
+def shared_size_changed(prefs, context):
+    state = context.window_manager.greybrowser
+    if prefs.shared_size:
+        library_sizes[state.source] = state.icon_size
+    else:
+        with browser_view.batch():
+            state.icon_size = library_sizes.get(state.source, state.icon_size)
+    remember_popup(state, context)
+
+
 def update_browser_thumbnail_size(state, context):
+    if not browser_view.loading and not preferences(context).shared_size:
+        library_sizes[state.source] = state.icon_size
     remember_popup(state, context)
     refresh_open_browsers()
 
 
 @bpy.app.handlers.persistent
 def restore_popup(_unused=None):
-    global active_browser_mode
     background.forget_reset_timers()
     state = bpy.context.window_manager.greybrowser
     previous_source = state.source
     try:
-        active_browser_mode = preferences(bpy.context).browser_mode
+        prefs = preferences(bpy.context)
+        if prefs.auto_rescan_libraries and not prefs.is_property_set("scan_policy"):
+            prefs.scan_policy = "WATCH"
         sync_enabled_libraries(bpy.context)
-        update_tag_index(preferences(bpy.context), bpy.context)
-        update_tag_search(bpy.context)
+        if not update_tag_index(prefs, bpy.context):
+            update_tag_search(bpy.context)
     except KeyError:
-        pass
+        return
     try:
         values = pending_settings if pending_settings is not None else json.loads(
             popup_path.read_text(encoding="utf-8"))
@@ -670,22 +682,21 @@ def restore_popup(_unused=None):
     if not isinstance(values, dict):
         return
     saved_interfaces = values.get("interfaces", {})
-    interface_views.clear()
-    if isinstance(saved_interfaces, dict):
-        interface_views.update((key, view) for key, view in saved_interfaces.items()
-                               if key in {"GPU", "NATIVE"} and isinstance(view, dict))
-    if "GPU" not in interface_views and "source" in values:
-        interface_views["GPU"] = {key: values[key] for key in ("source", "libraries") if key in values}
-    experimental_browser.restore_layout(values.get("experimental_layout"))
+    gpu_view = saved_interfaces.get("GPU") if isinstance(saved_interfaces, dict) else None
+    if not isinstance(gpu_view, dict) and isinstance(saved_interfaces, dict):
+        gpu_view = saved_interfaces.get("NATIVE")
+    gpu_browser.restore_layout(values.get("browser_layout", values.get("experimental_layout")))
     mapping_panel.restore_layout(values.get("mapping_layout"))
+    popup_layout.restore(values.get("native_popup_layouts"))
     if "icon_size" not in values:
         values["icon_size"] = LEGACY_ICON_SIZES.get(values.get("zoom"), 130)
     with browser_view.batch():
-        view = dict(values, **interface_views.get(active_browser_mode, interface_views.get("GPU", {})))
+        view = {**values, **gpu_view} if isinstance(gpu_view, dict) else values
         browser_view.restore(state, view, LIBRARY_LABELS, enabled_sources | {"ALL"},
                              lambda: configured_sections(bpy.context)[0])
+        restore_thumbnail_sizes(state, prefs, values.get("library_sizes"), values["icon_size"])
         for key in POPUP_FIELDS:
-            if key in values:
+            if key != "icon_size" and key in values:
                 try:
                     setattr(state, key, values[key])
                 except (TypeError, ValueError):
@@ -694,25 +705,6 @@ def restore_popup(_unused=None):
     if assets:
         ensure_index(bpy.context)
         set_assets(assets)
-
-
-def browser_mode_changed(prefs, context):
-    global active_browser_mode
-    if prefs.browser_mode == active_browser_mode or background is None:
-        return
-    state = context.window_manager.greybrowser
-    remember_popup(state, context)
-    active_browser_mode = prefs.browser_mode
-    if active_browser_mode == "NATIVE":
-        experimental_browser.close_all()
-    view = interface_views.get(active_browser_mode, interface_views.get("GPU", {}))
-    browser_view.restore(state, dict(view, favorites=list(browser_view.favorites)),
-                         LIBRARY_LABELS, enabled_sources | {"ALL"}, lambda: configured_sections(context)[0])
-    if catalog_source is not None:
-        ensure_index(context)
-        ensure_allowed_section(state, context)
-    remember_popup(state, context)
-    redraw()
 
 
 def update_search(self, context):
@@ -740,6 +732,10 @@ def switch_section(self, context):
 def switch_library(state, context):
     if browser_view.loading:
         return
+    if not preferences(context).shared_size:
+        library_sizes[browser_view.source] = state.icon_size
+        with browser_view.batch():
+            state.icon_size = library_sizes.get(state.source, state.icon_size)
     browser_view.switch_library(state, lambda: configured_sections(context)[0])
     ensure_index(context)
     remember_popup(state, context)
@@ -749,7 +745,7 @@ def switch_library(state, context):
 
 def configured_sections(context):
     source = context.window_manager.greybrowser.source
-    if source in {"ALL", "PBR", "QUIXEL"}:
+    if source in {"ALL", "PBR"}:
         return browser_state.ASSET_TABS
     if source == "POLYHAVEN":
         return POLYHAVEN_TABS[preferences(context).polyhaven_tabs]
@@ -806,9 +802,6 @@ class GREYBROWSER_Settings(bpy.types.PropertyGroup):
     preferred_section: StringProperty(options={"HIDDEN"})
     category: StringProperty(update=remember_popup)
     selected: StringProperty(update=remember_popup)
-    page: IntProperty(update=remember_popup, min=0)
-    sidebar_items: CollectionProperty(type=native_list.GREYBROWSER_SidebarItem, options={"SKIP_SAVE"})
-    sidebar_index: IntProperty(default=-1, min=-2, options={"SKIP_SAVE"}, update=native_list.select_row)
     scroll_asset: StringProperty(options={"SKIP_SAVE"})
     scroll_index: IntProperty(min=0, options={"SKIP_SAVE"})
     icon_size: IntProperty(name="Thumbnail Size", description="Preferred thumbnail size in the browser",
@@ -844,8 +837,8 @@ PBR_FOLDER_MODES = (
 
 class GREYBROWSER_CustomFolder(bpy.types.PropertyGroup):
     identifier: StringProperty(options={"HIDDEN"})
-    directory: StringProperty(name="Folder", subtype="DIR_PATH")
-    mode: EnumProperty(name="Folder Type", items=PBR_FOLDER_MODES, default="AUTO")
+    directory: StringProperty(name="Folder", subtype="DIR_PATH", update=settings_ui.changed)
+    mode: EnumProperty(name="Folder Type", items=PBR_FOLDER_MODES, default="AUTO", update=settings_ui.changed)
 
 
 class GREYBROWSER_OT_CustomFolder(bpy.types.Operator):
@@ -887,7 +880,7 @@ class GREYBROWSER_OT_CustomFolder(bpy.types.Operator):
             folders.remove(self.remove_index)
         else:
             return {"CANCELLED"}
-        context.preferences.is_dirty = True
+        settings_ui.changed(prefs, context)
         ensure_index(context)
         return {"FINISHED"}
 
@@ -923,7 +916,7 @@ def draw_folder_row(layout, owner, prop, path, *, mode=None, index=None):
 
 def draw_library_refresh(layout, prefs):
     row = layout.row(align=True)
-    row.prop(prefs, "auto_rescan_libraries")
+    row.prop(prefs, "scan_policy", text="Library scanning")
     rescan = row.row(align=True)
     rescan.enabled = any(path for source in prefs.enabled_libraries
                          for _, path, _, _ in library_folders(prefs, source))
@@ -935,98 +928,112 @@ def preference_section(layout, prefs, prop, title):
     expanded = getattr(prefs, prop)
     header = box.row()
     header.use_property_split = False
+    header.alignment = "LEFT"
     header.prop(prefs, prop, text=title, icon="TRIA_DOWN" if expanded else "TRIA_RIGHT",
                 emboss=False, toggle=True)
     return box.column() if expanded else None
 
 
-class GREYBROWSER_OT_LibraryFolders(bpy.types.Operator):
+class GREYBROWSER_OT_LibraryFolders(bpy.types.Operator, popup_layout.PopupLayout):
+    popup_layout_key = "library_folders"
     bl_idname = "greybrowser.library_folders"
     bl_label = "Library Folders"
     bl_description = "Manage library paths, enabled libraries, and rescans"
     bl_options = {"INTERNAL"}
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_popup(self, width=650)
+        self.load_popup_layout()
+        return self.invoke_saved_popup(context, event, 650, 330)
 
     def execute(self, context):
         return {"FINISHED"}
 
     def draw(self, context):
-        prefs = preferences(context)
-        draw_library_refresh(self.layout, prefs)
-        for source, prop in LIBRARY_ROOTS.items():
-            box = self.layout.box()
-            header = box.row(align=True)
-            enabled = source in prefs.enabled_libraries
-            header.operator("greybrowser.toggle_library", text=LIBRARY_LABELS[source], emboss=False,
-                            icon="CHECKBOX_HLT" if enabled else "CHECKBOX_DEHLT").source = source
-            folders = library_folders(prefs, source)
-            configured = [(slot, path, mode, excluded) for slot, path, mode, excluded in folders if path]
-            rescan = header.row(align=True)
-            rescan.enabled = enabled and bool(configured)
-            rescan.operator("greybrowser.rescan", text="Rescan", icon="FILE_REFRESH").source = source
-            if source == "PBR":
-                draw_folder_row(box, prefs, prop, folder_path(prefs.pbr_folder), mode="pbr_folder_mode")
-                for index, folder in enumerate(prefs.pbr_folders):
-                    draw_folder_row(box, folder, "directory", folder_path(folder.directory), mode="mode", index=index)
-                add = box.row(align=True)
-                add.operator_context = "INVOKE_DEFAULT"
-                add.operator("greybrowser.custom_folder", text="Add Folder…", icon="ADD").remove_index = -1
-            else:
-                draw_folder_row(box, prefs, prop, folders[0][1])
-            for slot, path, mode, excluded in configured:
-                catalog = catalogs.get(slot)
-                if (enabled and catalog
-                        and (catalog.root, catalog.mode, catalog.excluded) == (path, mode, excluded)):
-                    label = "Scanning Library" if catalog.job else catalog.error
-                    if label:
-                        box.label(text=f"{path.name}: {label}" if source == "PBR" else label,
-                                  icon="TIME" if catalog.job else "INFO", translate=False)
+        self.draw_popup_layout(self.layout)
+        settings_ui.draw_section(self.layout, context, "libraries")
+
+
+def draw_library_folder(box, prefs, source):
+    prop = LIBRARY_ROOTS[source]
+    enabled = source in prefs.enabled_libraries
+    header = box.row(align=True)
+    header.label(text="Library folder")
+    folders = library_folders(prefs, source)
+    configured = [(slot, path, mode, excluded) for slot, path, mode, excluded in folders if path]
+    rescan = header.row(align=True)
+    rescan.enabled = enabled and bool(configured)
+    rescan.operator("greybrowser.rescan", text="Rescan", icon="FILE_REFRESH").source = source
+    if source == "PBR":
+        draw_folder_row(box, prefs, prop, folder_path(prefs.pbr_folder), mode="pbr_folder_mode")
+        for index, folder in enumerate(prefs.pbr_folders):
+            draw_folder_row(box, folder, "directory", folder_path(folder.directory), mode="mode", index=index)
+        add = box.row(align=True)
+        add.operator_context = "INVOKE_DEFAULT"
+        add.operator("greybrowser.custom_folder", text="Add Folder…", icon="ADD").remove_index = -1
+    else:
+        draw_folder_row(box, prefs, prop, folders[0][1])
+    for slot, path, mode, excluded in configured:
+        catalog = catalogs.get(slot)
+        if (enabled and catalog
+                and (catalog.root, catalog.mode, catalog.excluded) == (path, mode, excluded)):
+            label = "Scanning Library" if catalog.job else catalog.error
+            if label:
+                box.label(text=f"{path.name}: {label}" if source == "PBR" else label,
+                          icon="TIME" if catalog.job else "INFO", translate=False)
 
 
 class GREYBROWSER_Preferences(bpy.types.AddonPreferences):
     material_renderer: EnumProperty(name="Material Renderer", items=(
         ("SCENE", "Active Scene", "Use Octane in Octane scenes and Principled materials otherwise", 2),
         ("CYCLES", "Cycles", "Build Principled materials", 0),
-        ("OCTANE", "Octane", "Build materials with the selected Octane shader", 1)), default="SCENE")
-    octane_model: EnumProperty(name="Octane Shader", items=octane_shader.MODEL_ITEMS, default="UNIVERSAL")
+        ("OCTANE", "Octane", "Build materials with the selected Octane shader", 1)), default="SCENE", update=settings_ui.changed)
+    octane_model: EnumProperty(name="Octane Shader", items=octane_shader.MODEL_ITEMS, default="UNIVERSAL", update=settings_ui.changed)
     cycles_displacement: EnumProperty(name="Displacement for New Materials", items=(
         ("BUMP", "Bump Only", "Use the height map for shader bump"),
         ("DISPLACEMENT", "Displacement Only", "Use true displacement on sufficiently subdivided geometry"),
         ("BOTH", "Displacement and Bump", "Use true displacement with bump for finer detail"),
-    ), default="BUMP")
+    ), default="BUMP", update=settings_ui.changed)
 
     bl_idname = PACKAGE
-    automatic_update_checks: BoolProperty(name="Check for Updates When Opening GreyBrowser", default=True)
+    automatic_update_checks: BoolProperty(name="Check for Updates When Opening GreyBrowser", default=True, update=settings_ui.changed)
+    scan_policy: EnumProperty(name="Library Scanning", items=(
+        ("MANUAL", "Manual only", "Rescan when requested"),
+        ("ONCE", "On first open per session", "Check enabled local libraries once per Blender session"),
+        ("WATCH", "When folders change", "Watch enabled libraries while browsing")),
+        default="MANUAL", update=settings_ui.after(auto_rescan_changed))
+    show_chips: BoolProperty(name="Show Search Chips", default=True, update=settings_ui.changed)
+    shared_size: BoolProperty(name="Use Same Thumbnail Size for All Libraries", default=True,
+                              update=settings_ui.after(shared_size_changed))
+    trim_margins: BoolProperty(name="Trim Transparent Thumbnail Margins", update=settings_ui.changed)
+    settings_query: StringProperty(name="Search settings", options={"SKIP_SAVE", "TEXTEDIT_UPDATE"})
     auto_rescan_libraries: BoolProperty(
         name="Auto Rescan", description="Check enabled library folders in the background while the browser popup is open",
         default=False, update=auto_rescan_changed)
     enabled_libraries: EnumProperty(name="Enabled Libraries", items=LIBRARY_TOGGLES,
                                     options={"ENUM_FLAG"}, default=set(LIBRARY_ROOTS),
-                                    update=update_enabled_libraries)
-    generated_tag_file: StringProperty(name="Generated Tag Index", subtype="FILE_PATH", update=lambda self, context: update_tag_index(self, context))
+                                    update=settings_ui.after(update_enabled_libraries))
+    generated_tag_file: StringProperty(name="Generated Tag Index", subtype="FILE_PATH", update=settings_ui.after(lambda self, context: update_tag_index(self, context)))
     excluded_tags: StringProperty(name="Tags Excluded from Name Search",
                                   description="Space-separated tags excluded from ordinary search. tag: still finds them",
-                                  update=lambda self, context: update_tag_search(context))
+                                  update=settings_ui.after(lambda self, context: update_tag_search(context)))
     quixel_folder: StringProperty(name="Quixel Bridge Library", subtype="DIR_PATH",
-                                  description="Bridge library root containing Downloaded/assetsData.json")
+                                  description="Bridge library root containing Downloaded/assetsData.json", update=settings_ui.changed)
     pbr_folder: StringProperty(name="Custom PBR Library", subtype="DIR_PATH",
-                               description="Root containing loose or nested PBR texture maps")
-    pbr_folder_mode: EnumProperty(name="Folder Type", items=PBR_FOLDER_MODES, default="AUTO")
+                               description="Root containing loose or nested PBR texture maps", update=settings_ui.changed)
+    pbr_folder_mode: EnumProperty(name="Folder Type", items=PBR_FOLDER_MODES, default="AUTO", update=settings_ui.changed)
     pbr_folders: CollectionProperty(type=GREYBROWSER_CustomFolder)
     polyhaven_folder: StringProperty(name="Poly Haven Library", subtype="DIR_PATH",
-                                     description="Root containing the Textures and HDRIs subfolders")
+                                     description="Root containing the Textures and HDRIs subfolders", update=settings_ui.changed)
     polyhaven_tabs: EnumProperty(name="Poly Haven Tabs", items=[
         ("ALL", "Materials and HDRIs", "Show both asset types"), ("MATERIALS", "Materials", "Show only materials"),
         ("HDRIS", "HDRIs", "Show only HDRIs"),
-    ], default="ALL", update=polyhaven_tabs_changed)
-    polyhaven_online: BoolProperty(name="Browse Poly Haven Online", default=True, update=polyhaven_browser.update_poly_preferences)
+    ], default="ALL", update=settings_ui.after(polyhaven_tabs_changed))
+    polyhaven_online: BoolProperty(name="Browse Poly Haven Online", default=True, update=settings_ui.after(polyhaven_browser.update_poly_preferences))
     polyhaven_in_all: BoolProperty(name="Include Online Poly Haven Assets in All Libraries",
-                                   update=polyhaven_browser.update_poly_preferences)
+                                   update=settings_ui.after(polyhaven_browser.update_poly_preferences))
     polyhaven_resolution: EnumProperty(name="Poly Haven Resolution", items=[
-        (str(size), f"{size}K", "") for size in (1, 2, 4, 8, 16)], default="4", update=polyhaven_browser.update_poly_resolution)
-    polyhaven_threads: IntProperty(name="Poly Haven Download Threads", default=6, min=1, max=10)
+        (str(size), f"{size}K", "") for size in (1, 2, 4, 8, 16)], default="4", update=settings_ui.after(polyhaven_browser.update_poly_resolution))
+    polyhaven_threads: IntProperty(name="Poly Haven Download Threads", default=6, min=1, max=10, update=settings_ui.changed)
     thumbnail_scope: EnumProperty(name="Generate For", items=[
         ("ALL", "Custom PBR, Poly Haven, and Quixel", "Generate for these local libraries"),
         ("PBR", "Custom PBR", "Generate for the Custom PBR library"),
@@ -1034,137 +1041,91 @@ class GREYBROWSER_Preferences(bpy.types.AddonPreferences):
         ("POLYHAVEN", "Poly Haven", "Generate for Poly Haven materials and HDRIs"),
         ("POLY_MATERIALS", "Poly Haven Materials", "Generate for Poly Haven materials"),
         ("POLY_HDRIS", "Poly Haven HDRIs", "Generate flat previews for Poly Haven HDRIs"),
-    ], default="ALL")
+    ], default="ALL", update=settings_ui.changed)
     thumbnail_style: EnumProperty(name="PBR Thumbnail Style", items=[
         ("FLAT", "Flat Swatch", "Use a downscaled image"),
         ("SPHERE", "Shaded Sphere", "Use local material maps and authored shading values"),
-    ], default="SPHERE")
+    ], default="SPHERE", update=settings_ui.changed)
     thumbnail_hdr: BoolProperty(name="Include EXR and HDR",
-                                description="Large HDR images can pause Blender while each file decodes")
+                                description="Large HDR images can pause Blender while each file decodes", update=settings_ui.changed)
     thumbnail_overwrite: BoolProperty(name="Regenerate Cached Thumbnails",
-                                      description="Refresh thumbnails generated by GreyBrowser for this style")
+                                      description="Refresh thumbnails generated by GreyBrowser for this style", update=settings_ui.changed)
     quixel_resolution: EnumProperty(name="Quixel Resolution", items=tuple(
-        (str(size), f"{size}K", f"Prefer {size}K maps when available") for size in (1, 2, 4, 8)), default="4")
+        (str(size), f"{size}K", f"Prefer {size}K maps when available") for size in (1, 2, 4, 8)), default="4", update=settings_ui.changed)
     hide_rules: StringProperty(name="Hide Assets Matching",
-                               description="Case-insensitive name rules, one per line or separated by commas")
-    browser_mode: EnumProperty(
-        name="Browser Interface", default="GPU", update=browser_mode_changed,
-        items=(("NATIVE", "Native", "Browse and apply assets in Blender's N-panel", 1),
-               ("GPU", "GPU", "Browse assets in the GPU window or overlay", 0)),
-    )
+                               description="Case-insensitive name rules, one per line or separated by commas", update=settings_ui.changed)
     experimental_floating: BoolProperty(
         name="Floating Window",
         description="Open the browser in a separate Blender window from the 3D View",
         default=True,
-    )
+        update=settings_ui.changed)
     browser_style: EnumProperty(
         name="Browser Appearance",
         items=(("BLENDER", "Blender Theme", "Use the active Blender theme for the browser frame and controls"),
                ("DARK", theme.THEME_LABEL, "Use the colors configured in the GreyBrowser Theme editor")),
-        default="DARK", update=lambda _self, _context: refresh_open_browsers(),
+        default="DARK", update=settings_ui.changed,
     )
     mapping_panel_style: EnumProperty(
         name="Material Mapping Style",
         items=(("BLENDER", "Blender Theme", "Use the colors and rounding from the active Blender theme"),
                ("DARK", theme.THEME_LABEL, "Use the colors configured in the GreyBrowser Theme editor")),
-        default="BLENDER", update=lambda _self, _context: redraw(),
+        default="BLENDER", update=settings_ui.changed,
     )
     theme_colors: PointerProperty(type=theme.GREYBROWSER_ThemeColors)
     mapping_gizmo_style: EnumProperty(
         name="Gizmo Style",
         items=(("FLAT", "2D", "Draw mapping handles in screen space"),
                ("SPATIAL", "3D", "Use Blender’s native gizmos aligned to the mapping axes")),
-        default="FLAT", update=lambda _self, _context: redraw(),
+        default="FLAT", update=settings_ui.changed,
     )
     mapping_gizmo_size: IntProperty(
         name="Mapping Gizmo Size (%)", description="Size of GreyBrowser’s viewport handles relative to their default",
-        default=100, min=25, max=250, update=lambda _self, _context: redraw(),
+        default=100, min=25, max=250, update=settings_ui.changed,
     )
     mapping_gizmo_lock_size: BoolProperty(
         name="Lock Gizmo Size", description="Keep the mapping gizmo the same size on screen when zooming",
-        default=True, update=lambda _self, _context: redraw(),
+        default=True, update=settings_ui.changed,
     )
     viewport_menu: BoolProperty(name="Show GreyBrowser in 3D View Header",
                                description="Show a GreyBrowser menu in the 3D View header",
-                               default=False, update=lambda self, context: redraw())
-    compact_grid: BoolProperty(name="Show Compact Grid in N-Panel", default=False)
-    compact_view: EnumProperty(
-        name="Sidebar View", default="GRID",
-        items=(("GRID", "Grid", "Show large thumbnail cards"),
-               ("LIST", "List", "Show a compact list with thumbnails and asset names")),
-    )
-    compact_columns: IntProperty(name="Columns", description="0 fits columns to the N-Panel width",
-                                 default=0, min=0, max=12)
-    compact_rows: IntProperty(name="Default Rows", default=2, min=1, max=12,
-                             description="Number of grid rows before adjusting the resize grip")
-    compact_list_rows: IntProperty(name="Default Rows", default=8, min=1, max=24,
-                                  description="Number of list rows before adjusting the resize grip")
-    compact_thumbnail_size: IntProperty(name="Thumbnail Size", description="Maximum thumbnail size in the N-Panel",
-                                        default=64, min=24, max=240)
+                               default=False, update=settings_ui.changed)
 
-
-    prefs_libraries_open: BoolProperty(name="Libraries", default=True)
-    prefs_quixel_open: BoolProperty(name="Quixel")
-    prefs_polyhaven_open: BoolProperty(name="Poly Haven")
-    prefs_search_open: BoolProperty(name="Search")
-    prefs_cycles_open: BoolProperty(name="Cycles")
-    prefs_octane_open: BoolProperty(name="Octane")
-    prefs_thumbnails_open: BoolProperty(name="Thumbnails")
-    prefs_repair_open: BoolProperty(name="Texture Link Repair")
+    prefs_libraries_open: BoolProperty(name="Libraries", default=True, update=settings_ui.changed)
+    prefs_quixel_open: BoolProperty(name="Quixel", update=settings_ui.changed)
+    prefs_polyhaven_open: BoolProperty(name="Poly Haven", update=settings_ui.changed)
+    prefs_search_open: BoolProperty(name="Search", update=settings_ui.changed)
+    prefs_render_open: BoolProperty(name="Rendering", update=settings_ui.changed)
+    prefs_pbr_open: BoolProperty(name="Custom PBR", update=settings_ui.changed)
+    prefs_interface_open: BoolProperty(name="Interface", update=settings_ui.changed)
+    prefs_gizmo_open: BoolProperty(name="Gizmo", update=settings_ui.changed)
+    prefs_maintenance_open: BoolProperty(name="Maintenance", update=settings_ui.changed)
+    prefs_thumbnails_open: BoolProperty(name="Thumbnails", update=settings_ui.changed)
 
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
 
-        mode = layout.row(align=True)
-        mode.use_property_split = False
-        mode.prop_enum(self, "browser_mode", "NATIVE", text="Native")
-        mode.prop_enum(self, "browser_mode", "GPU", text="GPU")
-        interface = layout.column()
-        if self.browser_mode == "NATIVE":
-            self.draw_native_preferences(interface)
-        else:
-            self.draw_gpu_preferences(interface, context.window_manager.greybrowser)
+        layout.prop(self, "settings_query", text="", icon="VIEWZOOM", placeholder="Search settings")
+        sections = list(settings_ui.visible(self, self.settings_query))
+        if not sections:
+            layout.label(text="No matching settings")
+        for key in sections:
+            title = settings_ui.SECTIONS[key][0]
+            if self.settings_query:
+                panel = layout.box()
+                panel.label(text=title)
+            else:
+                panel = preference_section(layout, self, settings_ui.flag(key), title)
+            if panel:
+                settings_ui.draw_section(panel, context, key, self.settings_query)
 
-        layout.separator()
-        layout.prop(self, "mapping_gizmo_size", slider=True)
-        layout.prop(self, "mapping_gizmo_style")
-        layout.prop(self, "mapping_gizmo_lock_size")
-        layout.separator()
-        folders = layout.row()
-        folders.operator_context = "INVOKE_DEFAULT"
-        folders.operator("greybrowser.library_folders", text="Library Folders…", icon="FILE_FOLDER")
-        layout.prop(self, "material_renderer", text="Renderer")
-        layout.prop(self, "viewport_menu")
-
-        if libraries := preference_section(layout, self, "prefs_libraries_open", "Libraries"):
-            self.draw_libraries(libraries)
-        if search := preference_section(layout, self, "prefs_search_open", "Search"):
-            self.draw_search(search)
-        if cycles := preference_section(layout, self, "prefs_cycles_open", "Cycles"):
-            cycles.prop(self, "cycles_displacement")
-        if octane := preference_section(layout, self, "prefs_octane_open", "Octane"):
-            octane.prop(self, "octane_model")
-        if thumbnails := preference_section(layout, self, "prefs_thumbnails_open", "Thumbnails"):
-            self.draw_thumbnails(thumbnails)
-
-        if repair := preference_section(layout, self, "prefs_repair_open", "Texture Link Repair"):
-            texture_repair.draw_actions(repair)
-
-        updates_box = layout.box()
-        updates_box.use_property_split = False
-        footer = updates_box.row(align=True)
-        footer.label(text=f"GreyBrowser {VERSION}", translate=False)
-        footer.operator("greybrowser.check_update", text="Check for Updates", icon="FILE_REFRESH")
-        updates_box.prop(self, "automatic_update_checks")
-        draw_update_offer(updates_box, context, in_preferences=True)
-
-    def draw_libraries(self, layout):
-        draw_library_refresh(layout, self)
-        if quixel := preference_section(layout, self, "prefs_quixel_open", "Quixel"):
+    def draw_source_options(self, layout, source):
+        if source == "QUIXEL":
+            quixel = layout
             quixel.prop(self, "quixel_resolution", text="Material Resolution")
-        if poly := preference_section(layout, self, "prefs_polyhaven_open", "Poly Haven"):
+        if source == "POLYHAVEN":
+            poly = layout
             poly.prop(self, "polyhaven_tabs", text="Tabs")
             poly.prop(self, "polyhaven_resolution", text="Asset Resolution")
             poly.prop(self, "polyhaven_threads", text="Concurrent Map Downloads")
@@ -1201,22 +1162,6 @@ class GREYBROWSER_Preferences(bpy.types.AddonPreferences):
         tags.label(text=tag_error or message, translate=False)
         tags.operator("greybrowser.export_tagging_sample", icon="EXPORT")
 
-    def draw_gpu_preferences(self, layout, state):
-        layout.prop(self, "browser_style", text="Appearance")
-        layout.prop(self, "experimental_floating")
-        layout.prop(state, "icon_size", slider=True)
-        layout.separator()
-        layout.prop(self, "mapping_panel_style")
-
-    def draw_native_preferences(self, layout):
-        layout.prop(self, "compact_view")
-        if self.compact_view == "GRID":
-            layout.prop(self, "compact_thumbnail_size", slider=True)
-            layout.prop(self, "compact_columns")
-            layout.prop(self, "compact_rows")
-        else:
-            layout.prop(self, "compact_list_rows")
-
     def draw_thumbnails(self, layout):
         options = layout.column(align=True)
         options.enabled = thumbnail_batch is None
@@ -1237,20 +1182,22 @@ class GREYBROWSER_OT_Rescan(bpy.types.Operator):
     def execute(self, context):
         if self.source and self.source not in LIBRARY_ROOTS:
             return {"CANCELLED"}
-        preview_cache.retry_failures()
+        preview_cache.retry_failures(None if self.all_libraries else self.source or None)
         ensure_index(context, refresh=True, source_filter=self.source, all_libraries=self.all_libraries)
         return {"FINISHED"}
 
 
-def draw_thumbnail_action(layout, *, source, icon_only=False):
+def draw_thumbnail_action(layout, *, source):
     if thumbnail_batch:
         row = layout.row(align=True)
-        row.operator("greybrowser.cancel_thumbnails", text="" if icon_only else "Cancel", icon="CANCEL")
+        row.operator("greybrowser.cancel_thumbnails", text="Cancel", icon="CANCEL")
     else:
-        layout.operator("greybrowser.generate_thumbnails", text="" if icon_only else "Generate Thumbnails",
+        layout.operator("greybrowser.generate_thumbnails", text="Generate Thumbnails",
                         icon="IMAGE_DATA").source = source
-    if thumbnail_status and not icon_only:
+    if thumbnail_status:
         layout.label(text=thumbnail_status)
+    if preview_cache and preview_cache.last_error:
+        layout.label(text=preview_cache.last_error, icon="ERROR")
 
 
 def finish_thumbnails(message):
@@ -1283,7 +1230,7 @@ def generate_next_thumbnail():
         try:
             results = batch.work.result()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            finish_thumbnails(f"Thumbnail worker failed: {error}")
+            finish_thumbnails(worker_error(error))
             return None
         batch.work = None
         for path, error in results:
@@ -1326,10 +1273,7 @@ class GREYBROWSER_OT_GenerateThumbnails(bpy.types.Operator):
         base = Path(bpy.utils.extension_path_user(PACKAGE, path="catalog", create=True))
         scope = self.source or prefs.thumbnail_scope
         libraries = []
-        sources = ("PBR", "POLYHAVEN", "QUIXEL") if scope == "ALL" else ("POLYHAVEN",) if scope.startswith("POLY_") else (scope,)
-        for source in sources:
-            if source not in THUMBNAIL_SOURCES:
-                continue
+        for source in batch_sources(scope, prefs.enabled_libraries):
             for _, path, mode, excluded in library_folders(prefs, source):
                 if not path:
                     continue
@@ -1337,11 +1281,11 @@ class GREYBROWSER_OT_GenerateThumbnails(bpy.types.Operator):
                     scope, ("materials", "hdris") if source == "POLYHAVEN" else ("materials", "textures", "hdris", "lightmaps"))
                 libraries.append((source, path, catalog_cache(base, source, path, mode, excluded), sections, mode, excluded))
         if not libraries:
-            self.report({"WARNING"}, "Set a library folder in GreyBrowser Preferences")
+            self.report({"WARNING"}, "Enable a library and set its folder in GreyBrowser Preferences")
             return {"CANCELLED"}
         style = prefs.thumbnail_style
         future = background.submit(thumbnail.candidates, libraries, style, prefs.thumbnail_hdr,
-                                   overwrite=prefs.thumbnail_overwrite)
+                                   prefs.thumbnail_overwrite)
         thumbnail_batch = SimpleNamespace(style=style, future=future, cancelled=Event(),
                                           overwrite=prefs.thumbnail_overwrite, iterator=None, work=None,
                                           total=0, done=0, written=0, failed=0, error="")
@@ -1366,71 +1310,6 @@ class GREYBROWSER_OT_CancelThumbnails(bpy.types.Operator):
         background.stop_watching(generate_next_thumbnail)
         finish_thumbnails(f"Thumbnail generation cancelled. {thumbnail_batch.written} saved")
         return {"FINISHED"}
-
-
-class GREYBROWSER_OT_BrowseAction(bpy.types.Operator):
-    bl_idname = "greybrowser.browse_action"
-    bl_label = "Browse GreyBrowser"
-    bl_options = {"INTERNAL"}
-
-    action: StringProperty()
-    value: StringProperty()
-
-    @classmethod
-    def description(cls, context, properties):
-        if properties.action == "REMOVE_SEARCH_CHIP":
-            return f"Remove the {properties.value} search filter"
-        if properties.action == "SELECT":
-            asset = by_id.get(properties.value, {})
-            sizes = sorted(asset.get("local_variants", ()), key=lambda size: int(size[:-1]))
-            details = (
-                "On disk: " + ", ".join(s.upper() for s in sizes) if sizes else "")
-            source = LIBRARY_LABELS.get(asset.get("_source"), "")
-            return " · ".join(filter(None, (asset.get("name", ""), source, details)))
-        return cls.bl_label
-
-    def invoke(self, context, event):
-        global last_card_click
-        if self.action != "SELECT":
-            last_card_click = None
-            return self.execute(context)
-        target = (context.window.as_pointer(), self.value)
-        last_card_click = asset_actions.next_click(
-            last_card_click, target, event, context.preferences.inputs.mouse_double_click_time)
-        if last_card_click is None:
-            asset = browser_state.select(context.window_manager.greybrowser, self.value, by_id)
-            if asset:
-                queue_primary_action(context, asset)
-                return {"FINISHED"}
-        return self.execute(context)
-
-    def execute(self, context):
-        state = context.window_manager.greybrowser
-        if self.action == "CATEGORY":
-            browser_view.set_category(state, self.value)
-            remember_popup(state, context)
-            refresh_open_browsers()
-            redraw()
-        elif self.action == "PAGE":
-            state.page = int(self.value)
-        elif self.action == "REMOVE_SEARCH_CHIP":
-            remove_search_chip(state, self.value)
-        elif self.action != "SELECT" or not browser_state.select(state, self.value, by_id):
-            return {"CANCELLED"}
-        return {"FINISHED"}
-
-
-def action(row, label, kind, value, **kwargs):
-    op = row.operator("greybrowser.browse_action", text=label, **kwargs)
-    op.action = kind
-    op.value = str(value)
-
-
-def favorite_action(layout, asset_id, *, icon_only=False):
-    starred = asset_id in browser_view.favorites
-    label = "" if icon_only else "Remove Favorite" if starred else "Add Favorite"
-    layout.operator("greybrowser.toggle_favorite", text=label, icon="SOLO_ON" if starred else "SOLO_OFF",
-                    depress=starred).asset_id = asset_id
 
 
 class GREYBROWSER_OT_ToggleFavorite(bpy.types.Operator):
@@ -1463,11 +1342,6 @@ class GREYBROWSER_OT_ToggleFavorite(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def asset_info_paths(asset, resolution):
-    files = asset_records.resolve_files(asset_catalog(asset), asset, resolution)
-    return files.folder, files.paths(), files.note
-
-
 CUSTOM_IMAGE_LABELS = {"textures": "Texture", "hdris": "HDRI", "lightmaps": "Light Map"}
 
 
@@ -1478,21 +1352,6 @@ def read_custom_image_sections():
         return {}
     return {key: section for key, section in values.items()
             if section in local_sources.CUSTOM_IMAGE_SECTIONS} if isinstance(values, dict) else {}
-
-
-def draw_show_under(layout, asset):
-    if (not asset or asset.get("_source") != "PBR" or not asset.get("image")
-            or asset["section"] not in CUSTOM_IMAGE_LABELS):
-        return
-    row = layout.row(align=True)
-    row.label(text="Show Under")
-    detected = asset.get("_detected_section", asset["section"])
-    current = asset["section"] if "_detected_section" in asset else "AUTO"
-    choices = (("AUTO", f"Automatic ({CUSTOM_IMAGE_LABELS[detected]})"), *CUSTOM_IMAGE_LABELS.items())
-    for section, label in choices:
-        op = row.operator("greybrowser.show_under", text=label, depress=section == current)
-        op.asset_id = asset["_key"]
-        op.section = section
 
 
 class GREYBROWSER_OT_ShowUnder(bpy.types.Operator):
@@ -1538,76 +1397,28 @@ class GREYBROWSER_OT_ShowUnder(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def matches_current_view(context):
+def warm_search():
+    if browser_is_open():
+        section = bpy.context.window_manager.greybrowser.section
+        if catalog_search.warm_tags(section):
+            return .02
+
+
+def matches_current_view(context, *, count_categories=False):
     state = context.window_manager.greybrowser
     prefs = preferences(context)
     hide_rules = "" if state.show_hidden else prefs.hide_rules
     favorites_filter = frozenset(browser_view.favorites) if state.favorites_only else None
     local_only = not polyhaven_browser.poly_enabled(context) or (state.source == "POLYHAVEN" and state.poly_local_only)
-    return catalog_search.filtered(state.section, state.category, state.search, hide_rules, favorites_filter, local_only)
-
-
-class GREYBROWSER_OT_AssetInfo(bpy.types.Operator):
-    bl_idname = "greybrowser.asset_info"
-    bl_label = "Asset Info"
-    bl_description = "Show source file details and open the asset folder"
-    bl_options = {"INTERNAL"}
-    asset_id: StringProperty()
-    resolution: StringProperty(options={"SKIP_SAVE"})
-
-    def execute(self, context):
-        return {"FINISHED"}
-
-    def invoke(self, context, event):
-        asset = by_id.get(self.asset_id)
-        asset = asset_records.exact_variant(asset, self.resolution)
-        if not asset:
-            return {"CANCELLED"}
-        catalog = asset_catalog(asset)
-        self.asset_name = asset["name"]
-        try:
-            folder, files, self.note = asset_info_paths(asset, int(preferences(context).quixel_resolution))
-            self.folder = str(folder) if folder.is_dir() else ""
-            self.rows = [image_info.inspect(path) for path in dict.fromkeys(files)]
-        except (OSError, RuntimeError, ValueError, KeyError) as error:
-            self.rows = []
-            self.note = str(error)
-            self.folder = ""
-            if catalog.source == "QUIXEL":
-                try:
-                    folder = local_sources.local_path(catalog.root, asset["sidecar"]).parent
-                    self.folder = str(folder) if folder.is_dir() else ""
-                except (OSError, ValueError, KeyError):
-                    pass
-        return context.window_manager.invoke_popup(self, width=700)
-
-    def draw(self, context):
-        header = self.layout.row(align=True)
-        header.label(text=self.asset_name, translate=False)
-        backplate_ui.draw_action(header, by_id.get(self.asset_id))
-        folder_button = header.row(align=True)
-        folder_button.enabled = bool(self.folder)
-        folder_button.operator("wm.path_open", text="Open Folder", icon="FILE_FOLDER").filepath = self.folder
-        draw_show_under(self.layout, by_id.get(self.asset_id))
-        if self.note:
-            self.layout.label(text=self.note, translate=False)
-        if not self.rows:
-            self.layout.label(text="No source images listed")
-            return
-        box = self.layout.box()
-        for values in (("Source File", "Dimensions", "Precision", "File Size"), *self.rows):
-            row = box.row()
-            columns = row.split(factor=.53)
-            columns.label(text=values[0], translate=False)
-            details = columns.row()
-            for value in values[1:]:
-                details.label(text=value, translate=False)
+    if browser_is_open() and catalog_search.warmed.get(state.section, 0) < len(catalog_search.section(state.section)[0]):
+        background.watch(warm_search, .05)
+    category = "" if count_categories else state.category
+    return catalog_search.filtered(state.section, category, state.search, hide_rules, favorites_filter,
+                                   local_only, include_replaced=count_categories and bool(catalog_search.replacements))
 
 
 def previews_changed():
     refresh_open_browsers()
-    for gallery in tuple(gallery_ui.galleries.values()):
-        gallery_ui.refresh_gallery(gallery)
     redraw()
 
 
@@ -1624,183 +1435,12 @@ def asset_preview_path(asset, *, fetch=True, grid=False):
     return file.path if file else None
 
 
-def grid_preview(asset):
-    try:
-        file = asset_preview_ref(asset, grid=True)
-        return file, preview_cache.icon(file)
-    except (OSError, ValueError):
-        return None, None
-
-
-def preview_for(asset):
-    return grid_preview(asset)[1]
-
-
-def load_preview(path):
-    return preview_cache.icon(preview_cache.reference(path))
-
-
-class GREYBROWSER_OT_FullPreview(bpy.types.Operator):
-    bl_idname = "greybrowser.full_preview"
-    bl_label = "Full Size"
-    bl_options = {"INTERNAL"}
-
-    def invoke(self, context, event):
-        self.gallery = gallery_ui.galleries.get(context.window.as_pointer())
-        preview = gallery_ui.gallery_preview(self.gallery) if self.gallery else None
-        if not preview:
-            return {"CANCELLED"}
-        self.size = gallery_ui.gallery_size(context, max(preview.image_size))
-        self.gallery.full_size = True
-        result = gallery_ui.invoke_gallery_popup(self, context, event, self.size, 22)
-        if "RUNNING_MODAL" not in result:
-            self.cancel(context)
-        return result
-
-    def draw(self, context):
-        self.layout.label(text=self.gallery.asset["name"], translate=False)
-        self.gallery.full_region = context.region_popup
-        if preview := gallery_ui.gallery_preview(self.gallery):
-            self.layout.template_icon(icon_value=preview.icon_id, scale=self.size / 20)
-
-    def cancel(self, context):
-        self.gallery.full_size = False
-        self.gallery.full_region = None
-
-    def execute(self, context):
-        self.cancel(context)
-        return {"FINISHED"}
-
-
 def material_preview_job(asset, catalog):
     if not catalog.cache or not catalog.reachable or asset.get("remote") or asset["section"] != "materials":
         return None, None
     local = dict(asset, preview="")
     path = thumbnail.destination(catalog.cache, local, "SPHERE", size=512)
     return path, ("generate", (catalog.root, catalog.cache, local, "SPHERE", True, 512))
-
-
-class GREYBROWSER_OT_RegenerateMaterialPreview(bpy.types.Operator):
-    bl_idname = "greybrowser.regenerate_material_preview"
-    bl_label = "Regenerate Preview"
-    bl_description = "Render a 512 × 512 sphere from the downloaded material files"
-    bl_options = {"INTERNAL"}
-
-    def execute(self, context):
-        gallery = gallery_ui.galleries.get(context.window.as_pointer()) if context.window else None
-        asset = by_id.get(gallery.asset["_key"]) if gallery else None
-        if asset is None:
-            return {"CANCELLED"}
-        catalog = asset_catalog(asset)
-        path, job = material_preview_job(asset, catalog)
-        if not path or gallery.root != catalog.root:
-            return {"CANCELLED"}
-        gallery.generated = path
-        preview_cache.failed_local.discard(path)
-        preview_cache.queue_local(path, job)
-        gallery_ui.refresh_gallery(gallery)
-        return {"FINISHED"}
-
-
-class GREYBROWSER_OT_Preview(bpy.types.Operator):
-    bl_idname = "greybrowser.preview"
-    bl_label = "Asset Info and Preview"
-    asset_id: StringProperty()
-
-    def invoke(self, context, event):
-        asset = by_id.get(self.asset_id)
-        if not asset:
-            return {"CANCELLED"}
-        window = context.window.as_pointer()
-        try:
-            main_file = asset_preview_ref(asset)
-        except (OSError, ValueError):
-            main_file = None
-        catalog = asset_catalog(asset)
-        generated, _ = material_preview_job(asset, catalog)
-        if not (main_file or generated or asset.get("online_preview_name")):
-            bpy.ops.greybrowser.asset_info("INVOKE_DEFAULT", asset_id=self.asset_id)
-            return {"FINISHED"}
-        self.gallery = SimpleNamespace(window=window, asset=asset, root=catalog.root,
-                                       generated=generated if not asset.get("preview") else None,
-                                       region=None, full_region=None, full_size=False,
-                                       pixel_limit=max(512, min(context.window.width, context.window.height)),
-                                       previews=bpy.utils.previews.new(), revisions={})
-        if main_file:
-            gallery_ui.gallery_image(self.gallery, main_file)
-        self.details = "Available to download" if asset.get("remote") else ""
-        if not self.details:
-            try:
-                _, files, note = asset_info_paths(asset, int(preferences(context).quixel_resolution))
-                if files:
-                    _, dimensions, precision, _ = image_info.inspect(files[0])
-                    self.details = " · ".join(part for part in (note, dimensions, precision) if part and part != "—")
-            except (OSError, RuntimeError, ValueError, KeyError):
-                pass
-        # Keep a stable gallery frame while previews of different sizes are displayed.
-        self.size = gallery_ui.gallery_size(context, 512)
-        gallery_ui.galleries[window] = self.gallery
-        controls = 22 * (1 + bool(self.details))
-        if asset_records.custom_image_key(catalog.root, asset):
-            controls += 22
-        popup = gallery_ui.invoke_gallery_popup(self, context, event, self.size, controls)
-        if "RUNNING_MODAL" not in popup:
-            self.cancel(context)
-        return popup
-
-    def draw(self, context):
-        gallery = self.gallery
-        gallery.region = context.region_popup
-        header = self.layout.row(align=True)
-        header.label(text=gallery.asset["name"], translate=False)
-        header.label(text=LIBRARY_LABELS[gallery.asset["_source"]], translate=False)
-        header.operator_context = "INVOKE_DEFAULT"
-        if gallery.asset.get("polyhaven_slug"):
-            draw_poly_download(header, gallery.asset)
-            backplate_ui.draw_action(header, gallery.asset)
-        if not gallery.asset.get("remote"):
-            header.operator("greybrowser.asset_info", text="Files", icon="FILE_FOLDER").asset_id = gallery.asset["_key"]
-        current = by_id.get(self.asset_id)
-        if current and material_preview_job(current, asset_catalog(current))[0]:
-            header.operator("greybrowser.regenerate_material_preview", icon="FILE_REFRESH")
-        draw_show_under(self.layout, by_id.get(self.asset_id))
-        if self.details:
-            self.layout.label(text=self.details, translate=False)
-        message = ("Loading Preview…" if (preview_cache.downloads or preview_cache.local_queue
-                                            or preview_cache.local_batch or preview_cache.manual_batch)
-                   else "Preview Unavailable")
-        preview = gallery_ui.gallery_preview(gallery)
-        if preview:
-            if gallery_ui.gallery_size(context, max(preview.image_size)) > self.size:
-                header.operator_context = "INVOKE_DEFAULT"
-                header.operator("greybrowser.full_preview", icon="FULLSCREEN_ENTER")
-        frame = self.layout.column(align=True)
-        frame.ui_units_y = self.size / 20
-        if preview:
-            native_size = max(preview.image_size) / context.preferences.system.ui_scale
-            display_size = min(self.size, native_size)
-            content_height = display_size
-        else:
-            content_height = 20
-        top_padding = (self.size - content_height) / 2
-        if top_padding > 0:
-            spacer = frame.row()
-            spacer.ui_units_y = top_padding / 20
-            spacer.label(text=" ")
-        row = frame.row()
-        row.alignment = "CENTER"
-        if preview:
-            row.template_icon(icon_value=preview.icon_id, scale=display_size / 20)
-        else:
-            row.label(text=message, icon="IMAGE_DATA")
-    def cancel(self, context):
-        gallery_ui.close_gallery(self.gallery)
-
-    def execute(self, context):
-        if hasattr(self, "gallery"):
-            self.cancel(context)
-            return {"FINISHED"}
-        return self.invoke(context, None)
 
 
 class GREYBROWSER_OT_Import(bpy.types.Operator):
@@ -1817,23 +1457,6 @@ class GREYBROWSER_OT_Import(bpy.types.Operator):
         ("DATA", "Non-Color", "Read the image as raw numeric values"),
     ), options={"SKIP_SAVE"})
 
-    def invoke(self, context, event):
-        if self.mode not in asset_actions.OCTANE_IMAGES:
-            return self.execute(context)
-        try:
-            target = asset_actions.texture_target(context)
-        except ValueError as error:
-            self.report({"ERROR"}, str(error))
-            return {"CANCELLED"}
-        self.target_id = target.session_uid
-        self.target_name = target.name
-        return context.window_manager.invoke_props_dialog(
-            self, width=350, title=asset_actions.OCTANE_IMAGES[self.mode][0], confirm_text="Add Image")
-
-    def draw(self, context):
-        self.layout.label(text=self.target_name, icon="NODETREE", translate=False)
-        self.layout.prop(self, "color_treatment")
-
     def execute(self, context):
         asset = by_id.get(self.asset_id)
         asset = asset_records.exact_variant(asset, self.resolution)
@@ -1844,8 +1467,6 @@ class GREYBROWSER_OT_Import(bpy.types.Operator):
             return {"CANCELLED"}
         catalog = asset_catalog(asset)
         try:
-            if hasattr(self, "target_id") and asset_actions.texture_target(context).session_uid != self.target_id:
-                raise ValueError("The shader tree changed. Reopen Add Image")
             files = asset_records.resolve_files(catalog, asset, int(preferences(context).quixel_resolution),
                                                 for_import=True)
             prefs = preferences(context)
@@ -1863,37 +1484,10 @@ class GREYBROWSER_OT_Import(bpy.types.Operator):
         omitted = ("Anisotropic rotation map skipped"
                    if model == "OPENPBR" and "Anisotropic Rotation" in files.maps else "")
         detail = " · ".join(filter(None, (octane_shader.MODELS[model][0] if model else "", files.note, omitted)))
-        self.report({"INFO"}, f'{asset["name"]} ({detail})' if detail else asset["name"])
-        return {"FINISHED"}
-
-
-def draw_mapping(layout, state, *, panel=False):
-    controls = layout.column(align=True) if panel else layout.row(align=True)
-    if not panel:
-        controls.prop(state, "mapping")
-    controls.prop(state, "scale", text="Import Size")
-    if panel or state.mapping != "UV":
-        controls.prop(state, "blend")
-    controls.prop(state, "advanced", text="Advanced" if panel else "", icon="PREFERENCES")
-    if state.advanced:
-        advanced = layout.column()
-        advanced.prop(state, "rotation")
-        advanced.prop(state, "offset")
-
-
-class GREYBROWSER_OT_MaterialPie(bpy.types.Operator):
-    bl_idname = "greybrowser.material_pie"
-    bl_label = "Material Actions"
-    bl_options = {"INTERNAL"}
-
-    asset_id: StringProperty()
-
-    def invoke(self, context, event):
-        asset = by_id.get(self.asset_id)
-        if not asset or asset["section"] != "materials":
-            return {"CANCELLED"}
-
-        open_material_pie(context, event, asset)
+        message = f'{asset["name"]} ({detail})' if detail else asset["name"]
+        if self.mode == asset_actions.COPY_NODES.mode:
+            message = f"{message} copied. Paste in the Shader Editor"
+        self.report({"INFO"}, message)
         return {"FINISHED"}
 
 
@@ -1916,13 +1510,23 @@ class GREYBROWSER_OT_UseAsWorld(bpy.types.Operator):
     def execute(self, context):
         asset = by_id.get(self.asset_id)
         asset = asset_records.exact_variant(asset, self.resolution)
-        if not asset or asset.get("remote") or asset["section"] not in asset_records.ENVIRONMENT_SECTIONS or not context.scene.is_editable:
+        if not asset or asset.get("remote") or not context.scene.is_editable:
             return {"CANCELLED"}
-        if self.mode not in asset_actions.ENVIRONMENT_MODES:
+        gobo = self.mode == asset_actions.GOBO.mode and asset["section"] == "textures"
+        environment = (asset["section"] in asset_records.ENVIRONMENT_SECTIONS
+                       and (self.mode in asset_actions.ENVIRONMENT_MODES or
+                            self.mode == asset_actions.LIGHT_MAP.mode and
+                            (asset["section"] == "lightmaps" or asset.get("area_light"))))
+        if not (gobo or environment):
             return {"CANCELLED"}
         catalog = asset_catalog(asset)
         try:
-            path = asset_records.environment_path(catalog, asset)
+            if gobo:
+                resolution = int(preferences(context).quixel_resolution) if catalog.source == "QUIXEL" else 1
+                files = asset_records.resolve_files(catalog, asset, resolution)
+                path = asset_actions.texture_path(asset, files.images)
+            else:
+                path = asset_records.environment_path(catalog, asset)
             if not path.is_file():
                 raise FileNotFoundError(path)
             asset_actions.apply_environment(context, asset, path, self.mode, material_renderer(context))
@@ -1937,100 +1541,6 @@ class GREYBROWSER_OT_UseAsWorld(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def open_asset_pie(context, event, asset):
-    if asset["section"] == "materials":
-        open_material_pie(context, event, asset, draw_action=experimental_browser.draw_asset_action)
-    elif asset["section"] in asset_records.ENVIRONMENT_SECTIONS:
-        def draw(menu, draw_context):
-            pie = menu.layout.menu_pie()
-            for action in asset_actions.ENVIRONMENT_PIE:
-                if action == asset_actions.VISIBLE_CARD and not asset.get("area_light"):
-                    continue
-                if asset.get("area_light") and action in {asset_actions.WORLD, asset_actions.REPLACE_WORLD}:
-                    pie.separator()
-                    continue
-                experimental_browser.draw_asset_action(pie, asset, action)
-            pie.operator_context = "INVOKE_DEFAULT"
-            pie.operator("greybrowser.preview", text="Info", icon="INFO").asset_id = asset["_key"]
-            backplate_ui.draw_action(pie, asset)
-        context.window_manager.popup_menu_pie(event, draw, title=asset["name"])
-
-
-def open_material_pie(context, event, asset, draw_action=asset_actions.draw):
-    def draw(menu, draw_context):
-        pie = menu.layout.menu_pie()
-        if material_renderer(draw_context) == "OCTANE":
-            slot = pie.column(align=True)
-            slot.enabled = bool(asset.get("remote") or asset_catalog(asset).reachable)
-            for action in asset_actions.OCTANE_PROJECTION_ACTIONS:
-                draw_action(slot, asset, action)
-        else:
-            pie.separator()
-        pie.separator()
-        box = pie.box()
-        box.label(text="Mapping Settings")
-        draw_mapping(box, draw_context.window_manager.greybrowser, panel=True)
-        for action in asset_actions.MATERIAL_PIE:
-            slot = pie.column()
-            slot.enabled = asset.get("remote") or asset_catalog(asset).reachable
-            draw_action(slot, asset, action)
-
-    context.window_manager.popup_menu_pie(event, draw, title=asset["name"])
-
-def draw_card_context_menu(menu, context):
-    asset = by_id.get(getattr(context, "greybrowser_card", None))
-    if not asset:
-        return
-    menu.layout.separator()
-    favorite_action(menu.layout, asset["_key"])
-    info = menu.layout.row()
-    info.operator_context = "INVOKE_DEFAULT"
-    info.operator("greybrowser.preview", icon="INFO").asset_id = asset["_key"]
-    catalog = asset_catalog(asset)
-    if catalog.reachable or asset.get("remote"):
-        row = menu.layout.row()
-        row.context_string_set("greybrowser_native_asset", asset["_key"])
-        row.menu(GREYBROWSER_MT_NativeAssetActions.bl_idname, text="Asset Actions")
-    if asset["section"] == "materials":
-        menu.layout.operator_context = "INVOKE_DEFAULT"
-        menu.layout.operator("greybrowser.material_pie", icon="MATERIAL").asset_id = asset["_key"]
-    elif asset["section"] in asset_records.ENVIRONMENT_SECTIONS:
-        asset_actions.draw(menu.layout, asset, asset_actions.primary(asset))
-
-
-def draw_card(card, asset, icon_scale, state, name_width):
-    lines = textwrap.wrap(asset["name"], width=name_width, max_lines=2, placeholder="...")
-    card = card.box()
-    draw_card_info(card, asset)
-    # Draw the preview and caption over one native button covering the card.
-    artwork = card.column(align=True)
-    artwork.ui_units_y = 0.01
-    selected = state.selected == asset["_key"]
-    starred = asset["_key"] in browser_view.favorites
-    preview = preview_for(asset)
-    if preview:
-        artwork.template_icon(icon_value=preview.icon_id, scale=icon_scale)
-    else:
-        placeholder = artwork.row()
-        placeholder.scale_y = icon_scale
-        placeholder.label(text="", icon="IMAGE_DATA")
-    for index, line in enumerate((lines + ["", ""])[:2]):
-        caption = artwork.row()
-        caption.alignment = "CENTER"
-        icon = ("CHECKMARK" if selected else "SOLO_ON" if starred else "NONE") if index == 0 else "NONE"
-        caption.label(text=line or " ", translate=False, icon=icon)
-    if state.source == "ALL":
-        caption = artwork.row()
-        caption.alignment = "CENTER"
-        caption.label(text=LIBRARY_LABELS[asset["_source"]], translate=False)
-
-    hit_area = card.row(align=True)
-    hit_area.scale_y = icon_scale + (3 if state.source == "ALL" else 2)
-    hit_area.operator_context = "INVOKE_DEFAULT"
-    hit_area.context_string_set("greybrowser_card", asset["_key"])
-    action(hit_area, "", "SELECT", asset["_key"], emboss=False, depress=state.selected == asset["_key"])
-
-
 def asset_categories(asset):
     if "categories" in asset:
         return list(map(tuple, asset["categories"]))
@@ -2040,39 +1550,10 @@ def asset_categories(asset):
 catalog_search = asset_records.CatalogSearch(asset_categories, asset_catalog)
 
 
-class GREYBROWSER_MT_Categories(bpy.types.Menu):
-    bl_idname = "GREYBROWSER_MT_categories"
-    bl_label = "Categories"
-
-    def draw(self, context):
-        layout = self.layout
-        state = context.window_manager.greybrowser
-        _, members = catalog_search.section(state.section)
-        active = asset_records.category_path(state.category, members)
-        path = asset_records.category_path(getattr(context, "greybrowser_category", ""), members)
-        layout.operator_context = "EXEC_DEFAULT"
-        label = f"All {path[-1]}" if path else "All Categories"
-        action(layout, label, "CATEGORY", asset_records.category_key(path),
-               icon="CHECKMARK" if active == path else "NONE", translate=not path)
-        children = sorted((child for child in members if child[:-1] == path),
-                          key=lambda child: child[-1].casefold())
-        if children:
-            layout.separator()
-        parents = {child[:-1] for child in members}
-        for child in children:
-            key = asset_records.category_key(child)
-            if child in parents:
-                row = layout.row()
-                row.context_string_set("greybrowser_category", key)
-                row.menu(self.bl_idname, text=child[-1], translate=False,
-                         icon="CHECKMARK" if active[:len(child)] == child else "NONE")
-            else:
-                action(layout, child[-1], "CATEGORY", key,
-                       icon="CHECKMARK" if active == child else "NONE", translate=False)
-
-
 def search_chips(state):
-    return asset_records.search_chips(state.search)
+    if not preferences(bpy.context).show_chips:
+        return []
+    return asset_records.search_chips(state.search, duplicates=state.source == "ALL" and state.section == "materials")
 
 
 def remove_search_chip(state, token):
@@ -2080,206 +1561,14 @@ def remove_search_chip(state, token):
     redraw()
 
 
-class GREYBROWSER_MT_SearchChips(bpy.types.Menu):
-    bl_idname = "GREYBROWSER_MT_search_chips"
-    bl_label = "Search Filters"
-
-    def draw(self, context):
-        self.layout.operator_context = "EXEC_DEFAULT"
-        for token, label in search_chips(context.window_manager.greybrowser):
-            action(self.layout, label, "REMOVE_SEARCH_CHIP", token, icon="X", translate=False)
-
-
-def draw_search_chips(layout, state, width):
-    chips = search_chips(state)
-    if not chips:
-        return
-    row = layout.row(align=True)
-    row.alignment = "LEFT"
-    row.operator_context = "EXEC_DEFAULT"
-    limit = max(1, min(5, int(width // 140)))
-    for token, label in chips[:limit]:
-        caption = label if len(label) <= 19 else label[:18] + "…"
-        action(row, caption, "REMOVE_SEARCH_CHIP", token, icon="X", translate=False)
-    if len(chips) > limit:
-        row.menu(GREYBROWSER_MT_SearchChips.bl_idname, text="More Filters", icon="DOWNARROW_HLT")
-
-
 def remember_grid_position(state, context, asset_key, index):
     if (state.scroll_asset, state.scroll_index) == (asset_key, index):
         return
+    if preview_cache:
+        preview_cache.idle_after = monotonic() + .2
     state.scroll_asset = asset_key
     state.scroll_index = index
     remember_popup(state, context)
-
-
-def draw_compact_browser(layout, context):
-    state = context.window_manager.greybrowser
-    prefs = preferences(context)
-    if prefs.auto_rescan_libraries:
-        background.watch(poll_library_refresh, .2)
-    width = context.region.width / context.preferences.system.ui_scale
-    list_view = prefs.compact_view == "LIST"
-    layout.prop(state, "source", text="Library")
-    draw_update_offer(layout, context)
-    toolbar = layout.row(align=True)
-    toolbar.prop(state, "search", text="", icon="VIEWZOOM")
-    toolbar.prop(state, "favorites_only", text="", icon="SOLO_ON" if state.favorites_only else "SOLO_OFF")
-    _, members = catalog_search.section(state.section) if catalog_source == state.source else ((), {})
-    category = asset_records.category_path(state.category, members)
-    filters = layout.row(align=True)
-    category_button = filters.row(align=True)
-    category_button.context_string_set("greybrowser_category", "")
-    category_button.menu(GREYBROWSER_MT_Categories.bl_idname, text=" → ".join(category) or "All Categories",
-                         icon="FILTER", translate=not category)
-    if state.source == "POLYHAVEN" and polyhaven_browser.poly_enabled(context):
-        filters.prop(state, "poly_local_only", text="", icon="FILE_FOLDER")
-    if prefs.hide_rules.strip():
-        filters.prop(state, "show_hidden", text="", icon="HIDE_OFF" if state.show_hidden else "HIDE_ON")
-    display = layout.row(align=True)
-    modes = display.row(align=True)
-    modes.prop_enum(prefs, "compact_view", "GRID", text="Grid")
-    modes.prop_enum(prefs, "compact_view", "LIST", text="List")
-    display.prop(prefs, "compact_list_rows" if list_view else "compact_rows")
-    if state.source in THUMBNAIL_SOURCES or state.source == "ALL":
-        draw_thumbnail_action(toolbar, source=state.source, icon_only=True)
-    toolbar.operator("greybrowser.rescan", text="", icon="FILE_REFRESH")
-    sections = available_sections(context)
-    tabs = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True) if (
-        width < 255 and len(sections) > 2) else layout.row(align=True)
-    for section in sections:
-        tabs.prop_enum(state, "section", section)
-    draw_search_chips(layout, state, width)
-
-    if catalog_source != state.source:
-        background.watch(load_native_browser, 0.0)
-        layout.label(text="Loading Library…", icon="TIME")
-        return
-    matches = matches_current_view(context)
-    selected = browser_state.selected_asset(state, matches, by_id)
-    if matches:
-        draw_native_actions(layout, context, selected)
-        layout.label(text=f"{len(matches):,} assets")
-        rows = prefs.compact_list_rows if list_view else prefs.compact_rows
-        native_list.draw(layout, state, matches, rows, grid=not list_view)
-    else:
-        layout.label(text=status or "No matching assets")
-
-    if selected:
-        draw_native_selection(layout, context, selected, width)
-    if status and matches:
-        layout.label(text=status)
-    if "POLYHAVEN" in active_sources(state.source):
-        polyhaven_browser.draw_status(layout, state.source == "POLYHAVEN" or prefs.polyhaven_in_all)
-    if (state.source in THUMBNAIL_SOURCES or state.source == "ALL") and thumbnail_status:
-        layout.label(text=thumbnail_status)
-
-
-def native_material_target(obj):
-    if issue := asset_actions.apply_target_error(obj):
-        return issue, "INFO", False
-    if obj.type == "MESH" and obj.mode == "EDIT":
-        count = obj.data.total_face_sel
-        message = f"Apply to {count} selected {'face' if count == 1 else 'faces'}" if count else "Select faces to apply"
-        return message, "FACESEL", count > 0
-    return "Apply to active object", "OBJECT_DATA", True
-
-
-def draw_native_selection(layout, context, asset, width):
-    details = layout.box()
-    for line in textwrap.wrap(asset["name"], max(12, int((width - 24) / 7))):
-        details.label(text=line, translate=False)
-    details.label(text=LIBRARY_LABELS[asset["_source"]], translate=False)
-    if asset["section"] == "materials":
-        message, icon, _ = native_material_target(context.object)
-        details.label(text=message, icon=icon)
-
-
-def draw_native_actions(layout, context, asset):
-    buttons = layout.row(align=True)
-    if asset is None:
-        buttons.label(text="Select an asset", icon="INFO")
-        return
-    catalog = asset_catalog(asset)
-    if catalog.reachable or asset.get("remote"):
-        primary = buttons.row(align=True)
-        primary.enabled = asset["section"] != "materials" or native_material_target(context.object)[2]
-        asset_actions.draw(primary, asset, asset_actions.primary(asset))
-        menu = buttons.row(align=True)
-        menu.context_string_set("greybrowser_native_asset", asset["_key"])
-        menu.menu(GREYBROWSER_MT_NativeAssetActions.bl_idname, text="", icon="DOWNARROW_HLT")
-        if asset.get("remote"):
-            draw_poly_download(buttons, asset, icon_only=True)
-    else:
-        buttons.label(text="Checking Library…" if catalog.job else "Files Unreachable",
-                      icon="TIME" if catalog.job else "ERROR")
-    favorite_action(buttons, asset["_key"], icon_only=True)
-    info = buttons.row(align=True)
-    info.operator_context = "INVOKE_DEFAULT"
-    info.operator("greybrowser.preview", text="", icon="INFO").asset_id = asset["_key"]
-
-
-class GREYBROWSER_MT_NativeAssetActions(bpy.types.Menu):
-    bl_idname = "GREYBROWSER_MT_native_asset_actions"
-    bl_label = "Asset Actions"
-
-    def draw(self, context):
-        asset = by_id.get(getattr(context, "greybrowser_native_asset", ""))
-        if asset is None:
-            return
-        layout = self.layout
-        renderer = material_renderer(context)
-        can_apply = native_material_target(context.object)[2] if asset["section"] == "materials" else True
-        for choice in asset_actions.footer(asset, renderer):
-            row = layout.row()
-            if choice.mode == "APPLY":
-                row.enabled = can_apply
-            asset_actions.draw(row, asset, choice)
-        if asset["section"] == "materials":
-            layout.separator()
-            projections = layout.column(align=True)
-            projections.enabled = can_apply
-            for choice in asset_actions.MATERIAL_PIE:
-                if choice.projection:
-                    asset_actions.draw(projections, asset, choice)
-            if renderer == "OCTANE":
-                for choice in asset_actions.OCTANE_PROJECTION_ACTIONS:
-                    asset_actions.draw(projections, asset, choice)
-            draw_mapping(layout.box(), context.window_manager.greybrowser, panel=True)
-        backplate_ui.draw_action(layout, asset)
-
-
-def load_native_browser():
-    context = bpy.context
-    ensure_index(context)
-    start_update_check(context)
-    redraw()
-
-
-def reveal_native_browser(context):
-    window, area = context.window, context.area
-    space = area.spaces.active
-    space.show_region_ui = True
-    area.tag_redraw()
-    deadline = monotonic() + 1.0
-
-    def focus_tab():
-        try:
-            if area not in window.screen.areas[:] or area.spaces.active != space or not space.show_region_ui:
-                return None
-            sidebar = next((region for region in area.regions if region.type == "UI"), None)
-            if sidebar:
-                sidebar.active_panel_category = "GreyBrowser"
-                sidebar.tag_redraw()
-                return None
-        except ReferenceError:
-            return None
-        except (TypeError, ValueError):
-            pass
-        return .05 if monotonic() < deadline else None
-
-    background.watch(focus_tab, 0.0)
-    background.watch(load_native_browser, 0.0)
 
 
 class GREYBROWSER_OT_Open(bpy.types.Operator):
@@ -2292,12 +1581,6 @@ class GREYBROWSER_OT_Open(bpy.types.Operator):
 
     def execute(self, context):
         prefs = preferences(context)
-        if prefs.browser_mode == "NATIVE":
-            if context.area.type == "NODE_EDITOR" and context.space_data.tree_type != "ShaderNodeTree":
-                self.report({"INFO"}, "Open the GreyBrowser sidebar in the 3D View or Shader Editor")
-                return {"CANCELLED"}
-            reveal_native_browser(context)
-            return {"FINISHED"}
         region = next((region for region in context.area.regions if region.type == "WINDOW"), None)
         if not region:
             return {"CANCELLED"}
@@ -2305,7 +1588,7 @@ class GREYBROWSER_OT_Open(bpy.types.Operator):
         start_update_check(context)
         with context.temp_override(region=region):
             if (context.area.type == "VIEW_3D" and prefs.experimental_floating
-                    and experimental_browser.open_floating(context)):
+                    and gpu_browser.open_floating(context)):
                 return {"FINISHED"}
             bpy.ops.greybrowser.experimental("INVOKE_DEFAULT")
         return {"FINISHED"}
@@ -2320,41 +1603,22 @@ class BrowserPanel:
     bl_category = "GreyBrowser"
 
     def draw(self, context):
-        prefs = preferences(context)
-        native = prefs.browser_mode == "NATIVE"
         layout = self.layout
         row = layout.row(align=True)
-        if not native:
-            row.operator("greybrowser.open", icon="ASSET_MANAGER")
+        row.operator("greybrowser.open", icon="ASSET_MANAGER")
         folders = row.row(align=True)
         folders.operator_context = "INVOKE_DEFAULT"
-        folders.operator("greybrowser.library_folders", text="Library Folders" if native else "", icon="FILE_FOLDER")
-        if native:
-            mapping = row.row(align=True)
-            mapping.operator_context = "INVOKE_REGION_WIN"
-            mapping.operator("greybrowser.adjust_materials", text="", icon="MATERIAL")
+        folders.operator("greybrowser.library_folders", text="", icon="FILE_FOLDER")
         row.operator("preferences.addon_show", text="", icon="PREFERENCES").module = PACKAGE
-        if not native:
-            row.operator("greybrowser.review_unused_materials", text="", icon="TRASH")
-            layout.prop(prefs, "compact_grid", text="Show Sidebar Browser")
-        if native or prefs.compact_grid:
-            draw_compact_browser(layout, context)
-        tools = layout
-        if native:
-            header, tools = layout.panel("greybrowser_native_tools", default_closed=True)
-            header.label(text="Tools")
-            if tools is None:
-                return
-            tools.operator("greybrowser.review_unused_materials", icon="TRASH")
-        else:
-            mapping = tools.row()
-            mapping.operator_context = "INVOKE_REGION_WIN"
-            mapping.operator("greybrowser.activate_material_mapping", icon="MATERIAL")
+        row.operator("greybrowser.review_unused_materials", text="", icon="TRASH")
+        mapping = layout.row()
+        mapping.operator_context = "INVOKE_REGION_WIN"
+        mapping.operator("greybrowser.activate_material_mapping", icon="MATERIAL")
         if context.object and context.object.active_material:
-            repair = tools.row()
+            repair = layout.row()
             repair.operator_context = "INVOKE_DEFAULT"
             repair.operator("greybrowser.texture_repair", text="Match From One File", icon="FILE_IMAGE").mode = "ANCHOR"
-        importer = tools.row()
+        importer = layout.row()
         importer.operator_context = "INVOKE_DEFAULT"
         importer.operator("greybrowser.import_materialx", icon="FILE_FOLDER")
 
@@ -2392,9 +1656,8 @@ def draw_viewport_header(header, context):
         layout.operator("wm.call_menu", text="GreyBrowser", icon="TRIA_DOWN").name = GREYBROWSER_MT_Viewport.bl_idname
 
 
-classes = (*backplate_ui.classes, materialx_import.GREYBROWSER_OT_ImportMaterialX,
-           native_list.GREYBROWSER_SidebarItem, GREYBROWSER_Settings,
-           native_list.GREYBROWSER_UL_Assets, native_list.GREYBROWSER_UL_GridRows,
+classes = (*settings_ui.classes, *backplate_ui.classes, materialx_import.GREYBROWSER_OT_ImportMaterialX,
+           GREYBROWSER_Settings,
            GREYBROWSER_CustomFolder, theme.GREYBROWSER_ThemeColors, GREYBROWSER_Preferences,
            GREYBROWSER_OT_CustomFolder, GREYBROWSER_OT_Rescan,
            GREYBROWSER_OT_ToggleLibrary, GREYBROWSER_OT_LibraryFolders,
@@ -2403,14 +1666,11 @@ classes = (*backplate_ui.classes, materialx_import.GREYBROWSER_OT_ImportMaterial
            GREYBROWSER_OT_ExportTaggingSample,
            *light_cards.classes,
            GREYBROWSER_OT_GenerateThumbnails, GREYBROWSER_OT_CancelThumbnails,
-           GREYBROWSER_OT_ToggleFavorite, GREYBROWSER_OT_ShowUnder, GREYBROWSER_OT_AssetInfo,
-           GREYBROWSER_MT_Categories, GREYBROWSER_MT_SearchChips, GREYBROWSER_MT_NativeAssetActions,
-           GREYBROWSER_OT_BrowseAction,
-           GREYBROWSER_OT_Preview, GREYBROWSER_OT_FullPreview, GREYBROWSER_OT_RegenerateMaterialPreview,
-           GREYBROWSER_OT_Import, GREYBROWSER_OT_MaterialPie, GREYBROWSER_OT_UseAsWorld,
+           GREYBROWSER_OT_ToggleFavorite, GREYBROWSER_OT_ShowUnder, source_maps.GREYBROWSER_OT_InsertMap,
+           *browser_menus.classes,
+           GREYBROWSER_OT_Import, GREYBROWSER_OT_UseAsWorld,
            GREYBROWSER_OT_Open,
-           experimental_browser.GREYBROWSER_OT_Experimental, experimental_browser.GREYBROWSER_MT_ExperimentalTools,
-           experimental_browser.GREYBROWSER_OT_GridAssetAction,
+           gpu_browser.GREYBROWSER_OT_GPU,
            *material_adjust.classes, *texture_repair.classes,
            mapping_panel.GREYBROWSER_OT_MappingPanel,
            material_gizmo.GREYBROWSER_OT_ActivateMaterialMapping,
@@ -2424,6 +1684,16 @@ classes = (*backplate_ui.classes, materialx_import.GREYBROWSER_OT_ImportMaterial
            material_gizmo.GREYBROWSER_GGT_MaterialMapping,
            material_gizmo.GREYBROWSER_GGT_MappingReadout,
            GREYBROWSER_MT_Viewport, GREYBROWSER_PT_Viewport, GREYBROWSER_PT_Shader)
+
+
+def ensure_mutable_toolbar(tool):
+    # Other add-ons can replace the outer toolbar list with a tuple.
+    # Blender inserts and removes tools in place. Nested tuples are flyouts.
+    from bl_ui.space_toolsystem_toolbar import VIEW3D_PT_tools_active
+    modes = VIEW3D_PT_tools_active._tools
+    mode = tool.bl_context_mode
+    if isinstance(modes[mode], tuple):
+        modes[mode] = list(modes[mode])
 
 
 def register():
@@ -2443,6 +1713,7 @@ def register():
     bpy.types.WindowManager.greybrowser = PointerProperty(type=GREYBROWSER_Settings)
     if not bpy.app.background:
         for tool in material_gizmo.tools:
+            ensure_mutable_toolbar(tool)
             # Keep the separator outside Blender's Scale flyout.
             bpy.utils.register_tool(tool, after={"builtin.scale_cage", "builtin.scale"}, separator=True, group=True)
     global popup_path, custom_image_path
@@ -2451,12 +1722,11 @@ def register():
     custom_image_sections.clear()
     custom_image_sections.update(read_custom_image_sections())
     bpy.app.handlers.load_post.append(restore_popup)
-    bpy.app.handlers.load_post.append(experimental_browser.close_restored_windows)
+    bpy.app.handlers.load_post.append(gpu_browser.close_restored_windows)
     bpy.app.handlers.load_pre.append(cancel_file_jobs)
-    background.watch(restore_popup, 0.0)
-    background.watch(experimental_browser.close_restored_windows, 0.0)
+    background.watch(settings_ui.initialize, 0.0, persistent=True)
+    background.watch(gpu_browser.close_restored_windows, 0.0)
     atexit.register(flush_popup_settings)
-    bpy.types.UI_MT_button_context_menu.append(draw_card_context_menu)
     config = bpy.context.window_manager.keyconfigs.addon
     if config:
         for name, space in (("3D View", "VIEW_3D"), ("Node Editor", "NODE_EDITOR")):
@@ -2480,15 +1750,15 @@ def unregister():
     gizmo_readout.unregister()
     bpy.app.handlers.load_pre.remove(cancel_file_jobs)
     cancel_file_jobs(None)
+    settings_ui.shutdown()
     background.close()
     polyhaven_browser.reset()
     update_task = update_available = None
     update_status = ""
     update_check_after = 0
-    bpy.types.UI_MT_button_context_menu.remove(draw_card_context_menu)
     thumbnail_batch = None
     bpy.app.handlers.load_post.remove(restore_popup)
-    bpy.app.handlers.load_post.remove(experimental_browser.close_restored_windows)
+    bpy.app.handlers.load_post.remove(gpu_browser.close_restored_windows)
     try:
         flush_popup_settings()
     except OSError as error:
@@ -2503,8 +1773,8 @@ def unregister():
     keymaps.clear()
     if not bpy.app.background:
         for tool in reversed(material_gizmo.tools):
+            ensure_mutable_toolbar(tool)
             bpy.utils.unregister_tool(tool)
     del bpy.types.WindowManager.greybrowser
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
-

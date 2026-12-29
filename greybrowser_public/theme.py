@@ -13,14 +13,14 @@ THEME_LABEL = "GreyBrowser Theme"
 class BrowserPalette:
     panel: tuple = (0.055, 0.063, 0.085, 0.99)
     surface: tuple = (0.087, 0.101, 0.135, 1)
-    border: tuple = (0.17, 0.19, 0.25, 1)
+    border: tuple = (0.168627, 0.188235, 0.25098, 1)
     text: tuple = (0.93, 0.94, 0.98, 1)
     muted: tuple = (0.61, 0.66, 0.75, 1)
-    accent: tuple = (0.46, 0.42, 0.91, 1)
-    selected: tuple = (0.23, 0.20, 0.41, 1)
+    accent: tuple = (0.872232, 0.425452, 0.111755, 1)
+    selected: tuple = (0.260118, 0.292559, 0.39637, 1)
     selected_text: tuple = (0.93, 0.94, 0.98, 1)
     hover: tuple = (0.17, 0.19, 0.25, 1)
-    card_icon: tuple = (0.087, 0.101, 0.135, 1)
+    card_icon: tuple = (0.148371, 0.166368, 0.223956, 1)
 
     @classmethod
     def from_theme(cls, theme):

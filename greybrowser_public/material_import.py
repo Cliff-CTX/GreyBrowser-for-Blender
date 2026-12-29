@@ -8,6 +8,9 @@ from . import octane_shader, shader
 from .asset_records import AssetFiles
 
 
+NODE_ONLY_MODES = {"PASTE", "COPY_NODES"}
+
+
 @dataclass(frozen=True)
 class MappingSettings:
     mapping: str = "UV"
@@ -30,7 +33,7 @@ class PreparedMaterial:
 
     def build(self, tree, scene):
         build(tree, scene, self.asset, self.files, self.settings, self.renderer,
-              self.octane_model, paste=self.mode == "PASTE")
+              self.octane_model, paste=self.mode in NODE_ONLY_MODES)
 
     def find_reusable(self, scene):
         for signature in self.signatures:
@@ -72,7 +75,7 @@ def prepare(context, root, asset, files, mode, projection, renderer, octane_mode
     else:
         settings = MappingSettings(mapping=projection or "UV")
 
-    if mode == "PASTE":
+    if mode in NODE_ONLY_MODES:
         return PreparedMaterial(asset, files, settings, renderer, octane_model, mode)
 
     if renderer == "CYCLES" and cycles_displacement != "BUMP" and "Height" in files.maps:

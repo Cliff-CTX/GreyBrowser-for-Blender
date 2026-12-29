@@ -53,13 +53,19 @@ NATIVE_PARAMETERS = {
 SCATTER_LIMIT = 0.01
 EMISSION_ROLES = {"Emission Color", "Emission Strength"}
 EXTRA_MAP_ROLES = {
-    "scatteringdistance": "Subsurface Distance",
+    "puzzlematte": "Puzzle Matte", "scatteringdistance": "Subsurface Distance",
     "scatteringcolor": "Subsurface Color", "normal-wrinkle": "Wrinkle Normal",
 }
 SUBSURFACE_MAPS = {"Subsurface Weight", "Subsurface Scale", "Subsurface Distance", "Subsurface Color"}
-VECTOR_MAPS = shader.COLOR_MAPS | {"Normal", "Coat Normal", "Wrinkle Normal"}
+VECTOR_MAPS = shader.COLOR_MAPS | {"Normal", "Coat Normal", "Puzzle Matte", "Wrinkle Normal"}
 WRINKLE_ROLES = {"Normal", "Wrinkle Normal"}
 WRINKLE_TAG = "greybrowser_octane_wrinkle"
+PATTERN_DEFAULTS = {
+    "baseColor": (0.694, 0.694, 0.694),
+    "layer1Color": (0, 0.078, 0.133),
+    "layer2Color": (0.509, 0.392, 0.246),
+    "layer3Color": (1, 0.15, 0.102),
+}
 IMAGE_NODES = {"OctaneRGBImage", "OctaneGreyscaleImage"}
 MAP_ROW_HEIGHT = 410
 TEXTURE_DISPLACEMENT = "OctaneTextureDisplacement"
@@ -311,6 +317,37 @@ def medium_color(value):
     return tuple(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels)
 
 
+def pattern_palette(asset):
+    settings = ((asset.get("meta", {}).get("standardsurface") or {}).get("base") or {}).get("puzzlemattecolors") or {}
+    if not settings.get("enabled", True):
+        return ()
+    # Palette RGB nodes receive scene-linear values directly.
+    return tuple(rgb(settings[key]) if settings.get(key) is not None else default
+                 for key, default in PATTERN_DEFAULTS.items())
+
+
+def pattern_texture(add, link, mask, base, palette, y):
+    def swatch(index, y):
+        color = add("OctaneRGBColor", 460, y, f"Pattern Swatch {index}")
+        color.a_value = palette[index]
+        return color.outputs[0]
+
+    color = swatch(0, y + 230)
+    for index in range(1, 4):
+        channel = add("OctaneChannelPicker", 460, y - 440 * index, f"Pattern Mask {index}")
+        channel.inputs["Channel"].default_value = str(index)
+        link(mask, channel.inputs["Input"])
+        mix = add("OctaneMixTexture", 690, y - 440 * index, f"Pattern Layer {index}")
+        link(channel.outputs[0], mix.inputs["Amount"])
+        link(color, mix.inputs["First texture"])
+        link(swatch(index, y - 440 * index - 210), mix.inputs["Second texture"])
+        color = mix.outputs[0]
+    product = add("OctaneMultiplyTexture", 890, y - 440 * 3, "Pattern × Base Color")
+    link(base, product.inputs["Texture 1"])
+    link(color, product.inputs["Texture 2"])
+    return product.outputs[0]
+
+
 def wrinkle_texture(add, link, base, detail, projection, y):
     def constant(value, x, y, label):
         node = add("OctaneRGBColor", x, y, label)
@@ -502,6 +539,8 @@ def required_material_tags(asset, maps, model="UNIVERSAL"):
     source, scatter = medium_parameters(asset)
     if subsurface_weight(source) > 0 or max(scatter) > SCATTER_LIMIT:
         tags.append("greybrowser_octane_media")
+    if "Puzzle Matte" in maps and "Base Color" in maps and pattern_palette(asset):
+        tags.append("greybrowser_octane_pattern")
     if model == "UNIVERSAL" and has_mapped_subsurface(asset, maps):
         tags.append("greybrowser_octane_mapped_subsurface")
     if WRINKLE_ROLES.issubset(maps):
@@ -623,7 +662,7 @@ def set_universal_subsurface(surface, asset, maps, add, link, y):
 
 def ordered_map_roles(maps, sockets, surface):
     order = {socket.name: index for index, socket in enumerate(surface.inputs)}
-    grouped = {"Wrinkle Normal": "Normal"}
+    grouped = {"Puzzle Matte": "Base Color", "Wrinkle Normal": "Normal"}
     extra_sockets = {"Emission Color": "Emission", "Emission Strength": "Emission"}
     extra_sockets.update(dict.fromkeys(SUBSURFACE_MAPS, "Medium"))
 
@@ -645,6 +684,9 @@ def build(tree, asset, files, settings, paste, model="UNIVERSAL"):
         thin = transmission_parameters(asset)[2]
         roles = {"Subsurface Weight", "Subsurface Color"} if thin else SUBSURFACE_MAPS
         maps.update((role, path) for role, path in files.maps.items() if role in roles)
+    palette = pattern_palette(asset) if "Puzzle Matte" in files.maps and "Base Color" in maps else ()
+    if palette:
+        maps["Puzzle Matte"] = files.maps["Puzzle Matte"]
     params = asset.get("meta", {}).get("params") or {}
     if not maps and not params:
         raise ValueError("No supported Octane maps or shader parameters")
@@ -661,7 +703,7 @@ def build(tree, asset, files, settings, paste, model="UNIVERSAL"):
         return node
 
     link = tree.links.new
-    surface_x = 1700 if "Wrinkle Normal" in maps else 960
+    surface_x = 1700 if "Wrinkle Normal" in maps else 1140 if palette else 960
     surface = add(MODELS[model][1], surface_x, 0, MODELS[model][0])
     surface.width = 225
     if universal:
@@ -676,7 +718,7 @@ def build(tree, asset, files, settings, paste, model="UNIVERSAL"):
         box = settings.mapping != "UV"
         projection = new_projection(tree, transform, settings.mapping)
     textures, emission_maps, subsurface_maps = {}, {}, {}
-    wrinkle = None
+    pattern = wrinkle = None
     for index, role in enumerate(ordered_map_roles(maps, sockets, surface)):
         path = maps[role]
         y = -index * MAP_ROW_HEIGHT
@@ -717,7 +759,9 @@ def build(tree, asset, files, settings, paste, model="UNIVERSAL"):
                 displacement.inputs["Subdivision level"].default_value = 3
             link(output, displacement.inputs["Texture"])
             output = displacement.outputs[0]
-        if role == "Wrinkle Normal":
+        if role == "Puzzle Matte":
+            pattern = output
+        elif role == "Wrinkle Normal":
             wrinkle = output
         elif universal and role in EMISSION_ROLES:
             emission_maps[role] = output
@@ -725,7 +769,11 @@ def build(tree, asset, files, settings, paste, model="UNIVERSAL"):
             subsurface_maps[role] = output
         else:
             link(output, surface.inputs[sockets[role]])
-    detail_y = -len(maps) * MAP_ROW_HEIGHT
+    base_color = surface.inputs[sockets["Base Color"]]
+    if pattern and base_color.is_linked:
+        base = base_color.links[0].from_socket
+        link(pattern_texture(add, link, pattern, base, palette, -len(maps) * MAP_ROW_HEIGHT), base_color)
+    detail_y = -len(maps) * MAP_ROW_HEIGHT - (1800 if pattern else 0)
     if universal:
         set_universal_subsurface(surface, asset, subsurface_maps, add, link, detail_y)
     if wrinkle:
